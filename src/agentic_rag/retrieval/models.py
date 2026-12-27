@@ -137,6 +137,9 @@ class ChildHit(BaseModel):
     )
     rrf_score: float | None = None
     rerank_score: float | None = None
+    # 1 = scoped topic/row, 2 = scope, 3 = direct company and date match.
+    # The raw RRF / encoder scores remain independently observable.
+    scope_priority: Literal[0, 1, 2, 3] = Field(default=0, exclude_if=lambda value: value == 0)
     contextualized_content: str | None = None
     representation_version: Literal["context-v1"] | None = None
     content_hash: str | None = Field(default=None, pattern=SHA256_PATTERN)
@@ -246,6 +249,7 @@ class ParentEvidence(BaseModel):
     content: str
     child_hits: tuple[ChildHit, ...]
     ast_locator: str | None = None
+    content_type: str | None = None
     retrieval_score: float = 0.0
     rrf_score: float | None = None
     rerank_score: float | None = None

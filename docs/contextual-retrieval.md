@@ -25,6 +25,10 @@ The first model-slot acquisition fixes `max_concurrency` for the lifetime of the
 
 ## Additive schema and source immutability
 
+Search hits may contain Docling markup for tables, lists, code or formulas. The builder and manifest reader validate the canonical Parent and its hash, reconstruct each Child from its source coordinates, and verify the search rendering. The existing Child hashes still bind the rendered body and its contextualized representation. Citations display original Parent text. A table excerpt must include its header and the selected rows within the same authorized Parent. If the budget cannot fit both, the packer omits that hit.
+
+The mapping uses the existing SQL content type and AST locators. Older checkpoints without a content type still require an exact match to the source or a supported rendering. Rechunking tables with empty edge cells, whitespace around rows or formatted blocks can change Child boundaries and IDs. Check the selected generation before rolling out a rebuild.
+
 Apply `0010_context_builds`, `0011_context_release`, and `0012_context_execution_fence` through the existing Alembic maintenance workflow **before enabling release control**. Startup performs read-only schema checks; it never migrates. Migration declarations are frozen; 0010/0011 add tables and 0012 adds execution-fence fields. Startup explicitly requires the 0012 fields. 0012 refuses an already-armed 0011 gate before any DDL: earlier executor ownership cannot be inferred safely. This pre-release implementation supports migration before first arm; it provides no automatic reconciliation of an armed, unfenced deployment. Do not downgrade while any context-aware role is running.
 
 `retrieval_builds` uniquely binds owner/version/generation to immutable manifest ref, representation policy, build fingerprint, original Parent projection hash and final child ID/search-hash digest. `document_versions` manifest/generation/count fields are the selected compatibility projection, not history. Registry membership still requires the document's current active source version, owner and no deletion/revocation fence.

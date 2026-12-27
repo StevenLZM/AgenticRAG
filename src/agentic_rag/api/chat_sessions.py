@@ -23,7 +23,7 @@ from agentic_rag.persistence.repositories import QueryRun
 from agentic_rag.query.answer_sources import cited_ids
 from agentic_rag.query.phases import PHASES, QueryPhase
 from agentic_rag.query.public_answer import PublicAnswer, project_public_answer
-from agentic_rag.orchestration.streaming import PublicSupervisorAnswer
+from agentic_rag.orchestration.streaming import SUPERVISOR_ANSWER_PROTOCOLS, PublicSupervisorAnswer
 from agentic_rag.runtime.chat_sources import SourceView
 
 chat_sessions_router = APIRouter(prefix="/v1/chat-sessions", tags=["chat"])
@@ -122,7 +122,7 @@ class TurnResponse(BaseModel):
             if run.status == RunStatus.COMPLETED
             else None
         )
-        if run.runtime_config_snapshot.get("answer_protocol_version") == "answer-v2" and run.answer is not None:
+        if run.runtime_config_snapshot.get("answer_protocol_version") in SUPERVISOR_ANSWER_PROTOCOLS and run.answer is not None:
             answer = PublicSupervisorAnswer.model_validate(run.answer)
         code = None
         if run.status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:

@@ -89,6 +89,7 @@ async def route_query(state: QueryState, gateway: ModelGateway, *, capabilities:
     call = ModelCall(
         model_role="light",
         snapshot=snapshot,
+        thinking="disabled" if snapshot.light_model_id.startswith("deepseek-") else None,
         messages=(
             {"role": "system", "content": prompt.content + (
                 "\nSERVER CAPABILITIES (not user permissions): " + capabilities.model_dump_json()

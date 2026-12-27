@@ -12,6 +12,7 @@ from agentic_rag.orchestration import schema
 from agentic_rag.orchestration.contracts import Gap, content_hash
 from agentic_rag.orchestration.dispatch import enqueue_task
 from agentic_rag.orchestration.store_sql import lock_run, now, save_run, utc
+from agentic_rag.orchestration.validation import RETRIEVAL_DEPENDENCY_GUIDANCE
 
 if TYPE_CHECKING:
     from agentic_rag.orchestration.store import CoordinationStore
@@ -50,6 +51,8 @@ async def continue_locked(db: AsyncSession, run: dict[str, Any], decision_id: st
     members = {m["task_key"] for m in group["spec"]["members"]}
     if not task_keys or len(set(task_keys)) != len(task_keys) or not set(task_keys) <= members:
         raise ValueError("continuation must name current group members")
+    if any(data["tasks"][key]["spec"]["dependencies"] for key in task_keys):
+        raise ValueError(f"Cannot continue dependent retrievals. {RETRIEVAL_DEPENDENCY_GUIDANCE}")
     if not parsed or any(gap.criterion_id not in {c["id"] for c in group["spec"]["criteria"]} for gap in parsed):
         raise ValueError("continuation needs concrete current-criterion gaps")
     if group["status"] != "feedback_ready":

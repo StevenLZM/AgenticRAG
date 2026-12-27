@@ -21,7 +21,6 @@ from docling_core.transforms.chunker.hierarchical_chunker import (  # type: igno
     ChunkingDocSerializer,
 )
 from docling_core.transforms.serializer.base import (  # type: ignore[import-not-found]
-    BaseDocSerializer,
     BaseSerializerProvider,
 )
 from docling_core.transforms.serializer.markdown import (  # type: ignore[import-not-found]
@@ -296,7 +295,7 @@ class _LimitedTokenizer(BaseTokenizer):
 class _StructuredSerializerProvider(BaseSerializerProvider):
     """Use Docling's Markdown table serializer so row/header splitting is retained."""
 
-    def get_serializer(self, doc: DoclingDocument) -> BaseDocSerializer:
+    def get_serializer(self, doc: DoclingDocument) -> ChunkingDocSerializer:
         return ChunkingDocSerializer(
             doc=doc,
             table_serializer=MarkdownTableSerializer(),
@@ -871,6 +870,176 @@ def resolve_ast_locator(canonical_ast: CanonicalAst, locator: AstLocator) -> str
     return "".join(resolved)
 
 
+def resolve_child_source(
+    parent_content: str,
+    parent_locator: AstLocator,
+    child_locator: AstLocator,
+    child_content: str | None,
+    *,
+    content_type: str | None = None,
+) -> str:
+    """Verify a rendered Child at its exact coordinates and return source text.
+
+    Ingestion knows the block type. Legacy retrieval may only have the two
+    locators. In either case, reconstruct the rendering from the Parent, never
+    strip arbitrary Markdown or search for a matching value elsewhere. Audit
+    replay can pass None to verify just the source coordinates.
+    """
+    origin = parent_locator.parent_char_from
+    start = child_locator.parent_char_from
+    end = child_locator.parent_char_to
+    if (
+        not origin <= start < end <= origin + len(parent_content)
+        or start != child_locator.spans[0].parent_char_from
+        or end != child_locator.spans[-1].parent_char_to
+    ):
+        raise ChunkingError("Child range is outside Parent content")
+    source = parent_content[start - origin : end - origin]
+    if (
+        parent_locator.spans[0].table_header_row_to
+        or content_type == "table"
+        or (
+            content_type is None
+            and child_content is not None
+            and child_content != source
+            and child_content.startswith("|")
+        )
+    ):
+        return _resolve_table_source(
+            parent_content, parent_locator, child_locator, child_content
+        )
+    expected = _clip_locator(
+        parent_locator,
+        start,
+        end,
+        segment_ordinal=child_locator.segment_ordinal,
+        parent_content=parent_content,
+    )
+    if expected != child_locator:
+        raise ChunkingError("Child locator differs from Parent source spans")
+    if child_content is None or child_content == source:
+        return source
+    if content_type in (None, "list_item"):
+        item_starts = {span.parent_char_from for span in parent_locator.spans}
+        rendered = "".join(
+            span.separator_before
+            + ("- " if span.parent_char_from in item_starts else "")
+            + parent_content[
+                span.parent_char_from - origin : span.parent_char_to - origin
+            ]
+            for span in expected.spans
+        )
+        if child_content == rendered:
+            return source
+    # Split code or formulas may retain just one delimiter. Semchunk can
+    # merge a final code fence with the configured double newline.
+    for kind, (opening, closing) in _BLOCK_DELIMITERS.items():
+        if content_type not in (None, kind):
+            continue
+        prefix = opening if start == origin else ""
+        suffix = closing if end == parent_locator.parent_char_to else ""
+        if child_content == prefix + source + suffix or (
+            kind == "code"
+            and not prefix
+            and suffix
+            and child_content == source + "\n" + suffix
+        ):
+            return source
+    raise ChunkingError("Child rendering differs from Parent source")
+
+
+def verify_chunk_sources(ast: CanonicalAst, parent: ParentChunk) -> None:
+    """Bind raw or enriched Children to the same verified Parent and AST."""
+    if (
+        resolve_ast_locator(ast, parent.ast_locator) != parent.content
+        or _sha256(parent.content) != parent.content_hash
+    ):
+        raise ChunkingError("Parent content or hash differs from canonical source")
+    for span in parent.ast_locator.spans:
+        block = ast.text_blocks[int(span.canonical_path.rsplit("/", 1)[1])]
+        if (span.page_from, span.page_to) != (
+            block.provenance.page_from,
+            block.provenance.page_to,
+        ):
+            raise ChunkingError("Parent pages differ from canonical source")
+        if parent.content_type in {"table", "list_item", "code", "formula"} and (
+            block.kind != parent.content_type
+        ):
+            raise ChunkingError("Parent type differs from canonical source")
+        if span.table_header_row_to and (
+            span.row_from is None
+            or span.row_to is None
+            or _raw_row_char_range(block.text, span.row_from, span.row_to)
+            != (span.char_from, span.char_to)
+        ):
+            raise ChunkingError("Parent table offsets differ from canonical rows")
+    for child in parent.children:
+        source = resolve_child_source(
+            parent.content,
+            parent.ast_locator,
+            child.ast_locator,
+            child.content,
+            content_type=parent.content_type,
+        )
+        if (
+            child.content_type != parent.content_type
+            or child.ordinal != child.ast_locator.segment_ordinal
+            or _sha256(child.contextualized_content) != child.content_hash
+            or resolve_ast_locator(ast, child.ast_locator) != source
+        ):
+            raise ChunkingError(
+                "Child content or locator differs from canonical source"
+            )
+
+
+def _resolve_table_source(
+    content: str, parent: AstLocator, child: AstLocator, rendered: str | None
+) -> str:
+    if len(parent.spans) != 1 or len(child.spans) != 1:
+        raise ChunkingError("table requires a single source span")
+    outer, inner = parent.spans[0], child.spans[0]
+    layout = _table_layout(content)
+    lines = content.splitlines()
+    header = outer.table_header_row_to
+    if header:
+        if (
+            outer.row_from is None
+            or outer.row_to is None
+            or inner.row_from is None
+            or inner.row_to is None
+            or header != _table_header_row_to(lines)
+            or len(layout) - 1 != outer.row_to - outer.row_from
+            or not outer.row_from <= inner.row_from < inner.row_to <= outer.row_to
+        ):
+            raise ChunkingError("Child table rows disagree with Parent")
+        start = inner.row_from - outer.row_from
+        end = inner.row_to - outer.row_from
+        expected = _table_row_locator(outer, layout, start, end, child.segment_ordinal)
+        source = "\n".join(lines[:header] + lines[header + start : header + end])
+    else:
+        if len(layout) != 1:
+            raise ChunkingError("table body missing row coordinates")
+        expected = parent.model_copy(update={"segment_ordinal": child.segment_ordinal})
+        start = end = 0
+        source = content
+    if child != expected:
+        raise ChunkingError("Child table coordinates differ from Parent rows")
+    if rendered is None or rendered == source:
+        return source
+    # Padding and numeric alignment depend on *all* rows in the Parent.
+    # Replay the production serializer before selecting the repeated header
+    # and body. Comparing flattened cells would lose column boundaries.
+    doc = DoclingDocument(name="table")
+    table = doc.add_table(data=_table_data(content))
+    serializer = _StructuredSerializerProvider().get_serializer(doc)
+    headings, body = serializer.table_serializer.get_header_and_body_lines(
+        table_text=serializer.serialize(item=table).text
+    )
+    if not headings or rendered != "".join(headings + body[start:end]):
+        raise ChunkingError("Child table rendering differs from Parent rows")
+    return source
+
+
 def _parent_docling_document(parent: ParentChunk) -> DoclingDocument:
     doc = DoclingDocument(name=parent.id)
     for level, heading in enumerate(parent.heading_path, start=1):
@@ -926,6 +1095,7 @@ def _table_cells(content: str) -> list[list[str]]:
 def _table_layout(content: str) -> list[_ParsedTableRow]:
     parsed: list[_ParsedTableRow] = []
     lines = content.splitlines(keepends=True) or [content]
+    header = lines[0].strip()
     cursor = 0
     for raw_index, raw_line in enumerate(lines):
         line = raw_line.rstrip("\r\n")
@@ -934,19 +1104,23 @@ def _table_layout(content: str) -> list[_ParsedTableRow]:
             cursor += len(raw_line)
             continue
         if "|" in stripped:
-            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
-        elif "\t" in stripped:
-            cells = [cell.strip() for cell in stripped.split("\t")]
+            # Only remove the outer Markdown border. A second pipe or a
+            # leading tab is an empty column, which must keep its position.
+            if header.startswith("|"):
+                stripped = stripped.removeprefix("|")
+            if header.endswith("|"):
+                stripped = stripped.removesuffix("|")
+            cells = [cell.strip() for cell in stripped.split("|")]
+        elif "\t" in line:
+            cells = [cell.strip() for cell in line.split("\t")]
         else:
             cells = [stripped]
-        leading = len(line) - len(line.lstrip())
-        trailing = len(line.rstrip())
         parsed.append(
             _ParsedTableRow(
                 cells=tuple(cells),
                 raw_index=raw_index,
-                char_from=cursor + leading,
-                char_to=cursor + trailing,
+                char_from=cursor,
+                char_to=cursor + len(line),
             )
         )
         cursor += len(raw_line)
@@ -1050,6 +1224,20 @@ def _table_child_locator(
     child_body = [row.cells for row in child_layout[1:]]
     local_start = _find_row_sequence(parent_body, child_body, row_cursor)
     local_to = local_start + len(child_body)
+    return _table_row_locator(
+        source, parent_layout, local_start, local_to, ordinal
+    ), local_to
+
+
+def _table_row_locator(
+    source: AstSpan,
+    parent_layout: Sequence[_ParsedTableRow],
+    local_start: int,
+    local_to: int,
+    ordinal: int,
+) -> AstLocator:
+    if source.row_from is None:
+        raise ChunkingError("table body missing row coordinates")
     canonical_from = source.row_from + local_start
     canonical_to = source.row_from + local_to
     parent_char_from = parent_layout[local_start + 1].char_from
@@ -1068,13 +1256,12 @@ def _table_child_locator(
             "separator_before": "",
         }
     )
-    locator = AstLocator(
+    return AstLocator(
         spans=(span,),
         segment_ordinal=ordinal,
         parent_char_from=span.parent_char_from,
         parent_char_to=span.parent_char_to,
     )
-    return locator, local_to
 
 
 def _find_row_sequence(
@@ -1137,7 +1324,7 @@ def _list_child_locator(
     ordinal: int,
     char_cursor: int,
 ) -> tuple[AstLocator, int]:
-    source_content = re.sub(r"(?m)^[*+-]\s+", "", child_content).strip()
+    source_content = re.sub(r"(?m)^- ", "", child_content)
     char_from = parent.content.find(source_content, char_cursor)
     if char_from < 0:
         raise ChunkingError("Docling list Child cannot be mapped to its Parent")
@@ -1154,6 +1341,9 @@ def _list_child_locator(
     )
 
 
+_BLOCK_DELIMITERS = {"code": ("```\n", "\n```"), "formula": ("$$", "$$")}
+
+
 def _formatted_child_locator(
     parent: ParentChunk,
     child_content: str,
@@ -1162,9 +1352,15 @@ def _formatted_child_locator(
     char_cursor: int,
 ) -> tuple[AstLocator, int]:
     unwrapped = child_content
-    if parent.content_type == "code":
-        unwrapped = re.sub(r"^```[^\n]*\n", "", unwrapped)
-        unwrapped = re.sub(r"\n+```$", "", unwrapped)
+    if parent.content_type in _BLOCK_DELIMITERS:
+        opening, closing = _BLOCK_DELIMITERS[parent.content_type]
+        unwrapped = child_content.removeprefix(opening).removesuffix(closing)
+        if (
+            parent.content_type == "code"
+            and unwrapped.endswith("\n")
+            and (parent.content.find(unwrapped, char_cursor) < 0)
+        ):
+            unwrapped = unwrapped.removesuffix("\n")
     char_from = parent.content.find(unwrapped, char_cursor)
     if char_from < 0:
         raise ChunkingError(f"Docling Child cannot be mapped to Parent {parent.id}")

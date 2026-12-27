@@ -91,3 +91,27 @@ def test_final_context_rank_uses_actual_cropped_fact_text():
     assert result["metrics"]["fact_recall@1"] == 0
     assert result["metrics"]["fact_recall@3"] == 1
     assert result["metrics"]["binary_ndcg@3"] == pytest.approx(1 / math.log2(3))
+
+
+def test_missing_observations_never_become_empty_retrieval_or_rerank_credit():
+    result = score_rounds(case_with_two_facts(), [
+        {"stages": {"dense": [], "rerank": ["old", "new"]}, "stage_status": {"rerank": "fallback"}},
+        {"stages": {"dense": None}, "parent_ids": None},
+    ])
+    assert result["rounds"][0]["dense"]["metrics"]["mrr"] == 0.0
+    assert result["rounds"][1]["dense"]["metrics"]["mrr"] is None
+    assert result["stage_counts"]["parent"] == {"unknown": 2}
+    assert result["union"]["parent"]["fact_recall"] is None
+    assert result["union"]["rerank"]["complete_evidence"] is None
+    assert result["union"]["dense"]["fact_recall"] is None
+    assert result["stage_counts"]["bm25"] == {"unknown": 2}
+    assert result["new_fact_gain"]["dense"] == [0, None]
+    assert result["new_fact_gain"]["rerank"] == [None, None]
+
+
+def test_unknown_earlier_ranks_preserve_proven_union_but_cannot_confirm_gain():
+    result = score_rounds(case_with_two_facts(), [
+        {"stages": {"dense": None}}, {"stages": {"dense": ["old", "new"]}},
+    ])
+    assert result["union"]["dense"]["complete_evidence"] == 1
+    assert result["new_fact_gain"]["dense"] == [None, None]

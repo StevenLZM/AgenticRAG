@@ -271,3 +271,19 @@ async def test_fast_path_degrades_to_research_when_all_retrieval_is_unavailable(
     assert retrieval.calls == 1
     assert update["next_node"] == "research_agent"
     assert update["errors"][0]["code"] == "fast_retrieval_unavailable"
+
+
+async def test_deepseek_route_and_legacy_fast_query_keep_the_explicit_company():
+    from agentic_rag.models.schemas import EvidenceGrade
+    from agentic_rag.query.fast_rag import FastRagDependencies, run_fast_rag
+    from agentic_rag.query.router import route_query
+    from agentic_rag.query.state import new_query_state
+
+    snapshot = SNAPSHOT.model_copy(update={"light_model_id": "deepseek-v4-flash"})
+    state = new_query_state(run_id="test", question="远航物流公司的培训标准？", scope=SCOPE, snapshot=snapshot)
+    gateway = FakeGateway(RouteDecision(route="fast_rag", normalized_query="培训标准", reason_code="simple"))
+    state.update(await route_query(state, gateway))
+    retrieval = FakeRetrieval()
+    await run_fast_rag(state, FastRagDependencies(retrieval, EvidenceBuilder(), FakeGrader(EvidenceGrade(decision="sufficient"))))
+    assert retrieval.calls[0][0].query == "远航物流公司 培训标准"
+    assert gateway.calls[0][0].thinking == "disabled"

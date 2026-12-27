@@ -23,3 +23,59 @@ def test_actions_do_not_admit_generic_tool_calls_or_mixed_mutations():
         module.SupervisorDecision.model_validate({"action": "calculate", "expression": "1+2", "reason": "x"})
     with pytest.raises(ValidationError):
         module.SupervisorDecision.model_validate({"action": "answer", "reason": "ready", "question": "conflicting action"})
+
+
+@pytest.mark.parametrize("question", [
+    "青峰科技公司2024年成都培训费限额是多少？单位是什么？",
+    "远帆公司 2023年项目与财务管理制度中，“收款及例外”有哪些规定或记录？",
+    "青峰科技公司2024年3月16日断电持续了几分钟？",
+    "《蓝山员工手册》中“假期”有哪些规则？",
+])
+async def test_scoped_lookup_searches_before_clarification(question):
+    from agentic_rag.orchestration.supervisor import Supervisor
+
+    execution = Execution({"kind": "clarify", "reason": "No public record, missing document",
+                           "clarification": "Please supply a source.", "requires_calculation": False,
+                           "multiple_targets": "单位" in question})
+    route = await Supervisor().route(question, execution)
+    assert route.fast and not route.clarification
+    assert "knowledge base" in execution.calls[0][1]["instructions"]
+
+
+@pytest.mark.parametrize("question", [
+    "这家公司去年的培训费限额是多少？",
+    "青峰公司2024年那项标准是多少？",
+    "青峰公司和远帆公司2024年培训费分别是多少？",
+    "青峰公司2024年培训费和交通费是多少？",
+    "青峰公司2024年培训费增加了多少？",
+    "青峰公司2024年库存还有多少台？请说明计算。",
+    "青峰公司2024年培训费是多少？谁来审批？",
+])
+async def test_lookup_guard_does_not_shortcut_other_intents(question):
+    from agentic_rag.orchestration.supervisor import Supervisor
+
+    execution = Execution({"kind": "clarify", "reason": "missing scope", "clarification": "Which item?",
+                           "requires_calculation": False, "multiple_targets": False})
+    assert (await Supervisor().route(question, execution)).kind == "clarify"
+
+
+async def test_lookup_guard_preserves_business_context_and_calculation():
+    from agentic_rag.orchestration.supervisor import Supervisor
+
+    question = "青峰公司2024年培训费限额是多少？"
+    scoped = Execution({"kind": "clarify", "reason": "ambiguous business assignment", "clarification": "Which site?",
+                        "requires_calculation": False, "multiple_targets": False})
+    scoped.business_context = object()
+    assert (await Supervisor().route(question, scoped)).kind == "clarify"
+    calculation = Execution({"kind": "analysis", "reason": "derived",
+                             "requires_calculation": True, "multiple_targets": False})
+    assert (await Supervisor().route(question, calculation)).kind == "analysis"
+
+
+async def test_measurement_unit_does_not_require_an_independent_research_task():
+    from agentic_rag.orchestration.supervisor import Supervisor
+
+    execution = Execution({"kind": "fact", "reason": "value and unit", "requires_calculation": False,
+                           "multiple_targets": True})
+    route = await Supervisor().route("青峰公司2022年补贴的金额是多少？单位是什么？", execution)
+    assert route.fast

@@ -174,6 +174,32 @@ class TodoReducer:
         )),), actor=SUPERVISOR_OWNER)
 
     @classmethod
+    def rebind_outputs(
+        cls, todos: tuple[TodoItem, ...], retained: Mapping[str, tuple[str, ...]], results: Mapping[str, object],
+    ) -> tuple[TodoItem, ...]:
+        """Invalidate missing outputs and their dependants, even in a non-topological checkpoint."""
+        cls.validate(todos)
+        valid = {
+            todo.id for todo in todos if todo.status == "completed"
+            and (todo.evidence_ids or todo.result_ref)
+            and (not todo.evidence_ids or retained.get(todo.id))
+            and (not todo.result_ref or todo.result_ref in results)
+        }
+        while invalid := {todo.id for todo in todos if todo.id in valid and not valid.issuperset(todo.blocked_by)}:
+            valid.difference_update(invalid)
+        updated = []
+        for todo in todos:
+            if todo.id in valid:
+                todo = todo.model_copy(update={"evidence_ids": retained.get(todo.id, ())})
+            elif todo.status == "completed" or todo.evidence_ids or todo.result_ref:
+                todo = todo.model_copy(update={
+                    "status": "blocked" if todo.status == "completed" else todo.status,
+                    "evidence_ids": (), "result_ref": None,
+                })
+            updated.append(todo)
+        return tuple(updated)
+
+    @classmethod
     def block_many(cls, todos: tuple[TodoItem, ...], todo_ids: tuple[str, ...]) -> tuple[TodoItem, ...]:
         cls.validate(todos)
         active = {todo.id for todo in todos if todo.status in {"pending", "in_progress"}}

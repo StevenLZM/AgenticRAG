@@ -97,7 +97,7 @@ class MetricsProjector:
             seen_event_keys.add(event.event_key)
             processed += 1
             event_type = event.event_type.upper()
-            attributes = self._attributes_for(event)
+            attributes = verified_event_attributes(event, self._artifacts)
             _add_number(metrics, "queue_wait_seconds", attributes.get("queue_wait_seconds"))
             _add_number(metrics, "retrieval_rounds", attributes.get("retrieval_rounds"))
             _add_number(metrics, "retrieval_candidates", attributes.get("candidate_count"))
@@ -200,29 +200,30 @@ class MetricsProjector:
             ),
         )
 
-    def _attributes_for(self, event: AgentEvent) -> dict[str, Any]:
-        if event.payload_ref is None or self._artifacts is None:
-            return {}
-        try:
-            ref = self._artifacts.describe(event.payload_ref)
-            payload = self._artifacts.read_json(ref)
-        except (OSError, ValueError, TypeError):
-            return {}
-        if not isinstance(payload, Mapping):
-            return {}
-        attributes = payload.get("attributes")
-        if not isinstance(attributes, Mapping):
-            return {}
-        safe_attributes = sanitize_attributes(attributes)
-        expected_uri = "artifact://observability/events/" + _artifact_digest(
-            event.user_id,
-            event.run_id,
-            event.event_key,
-            {"attributes": safe_attributes},
-        ) + ".json"
-        if event.payload_ref != expected_uri or dict(payload) != {"attributes": safe_attributes}:
-            return {}
-        return safe_attributes
+
+def verified_event_attributes(event: AgentEvent, artifacts: ArtifactStore | None) -> dict[str, Any]:
+    if event.payload_ref is None or artifacts is None:
+        return {}
+    try:
+        ref = artifacts.describe(event.payload_ref)
+        payload = artifacts.read_json(ref)
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(payload, Mapping):
+        return {}
+    attributes = payload.get("attributes")
+    if not isinstance(attributes, Mapping):
+        return {}
+    safe_attributes = sanitize_attributes(attributes)
+    expected_uri = "artifact://observability/events/" + _artifact_digest(
+        event.user_id,
+        event.run_id,
+        event.event_key,
+        {"attributes": safe_attributes},
+    ) + ".json"
+    if event.payload_ref != expected_uri or dict(payload) != {"attributes": safe_attributes}:
+        return {}
+    return safe_attributes
 
 
 def _empty_metrics() -> dict[str, float | int]:

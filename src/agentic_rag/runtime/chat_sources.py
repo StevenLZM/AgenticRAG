@@ -43,6 +43,7 @@ class ChatSourceService:
         self.parent_repository_factory = parent_repository_factory
 
     async def get(self, scope: UserScope, session_id: str, run_id: str) -> SourceView:
+        from agentic_rag.orchestration.streaming import SUPERVISOR_ANSWER_PROTOCOLS, PublicSupervisorAnswer
         async with self.session_factory() as db:
             from agentic_rag.persistence.context_release import check_context_admission
             await check_context_admission(db, lock=False)
@@ -56,8 +57,7 @@ class ChatSourceService:
                 frozen = run.runtime_config_snapshot
                 if (frozen.get("index_generation"), frozen.get("expected_representation_version")) != (self.expected_snapshot.index_generation, self.expected_snapshot.expected_representation_version):
                     return SourceView(status="unavailable")
-            if run.runtime_config_snapshot.get("answer_protocol_version") == "answer-v2" and run.answer:
-                from agentic_rag.orchestration.streaming import PublicSupervisorAnswer
+            if run.runtime_config_snapshot.get("answer_protocol_version") in SUPERVISOR_ANSWER_PROTOCOLS and run.answer:
                 ids = cited_ids(PublicSupervisorAnswer.model_validate(run.answer))
             else:
                 ids = cited_ids(project_public_answer(run.answer))

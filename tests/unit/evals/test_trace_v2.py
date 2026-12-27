@@ -94,3 +94,81 @@ def test_degraded_components_preserved_in_actual_retrieval_stages():
     result = project_case_trace(run, state, snapshot_id=SNAPSHOT.snapshot_id)
     assert result["retrieval_rounds"][0]["stage_status"]["dense"] == "failed"
     assert result["retrieval_rounds"][0]["stage_status"]["rerank"] == "fallback"
+
+
+def test_query_graph_exposes_quality_and_filters_non_parent_support_ids():
+    run, state = observed()
+    state["evidence"] = [{"parent_id": "p1"}, {"parent_id": None}]
+    run["answer"]["evidence_parent_ids"] = ["p1"]
+    trace = project_case_trace(run, state, snapshot_id=SNAPSHOT.snapshot_id)
+    assert trace["execution_version"] == "query-v2"
+    assert trace["answer_protocol_version"] == "answer-v1"
+    assert trace["quality_status"] == "passed"
+    assert trace["answer_mode"] == "full"
+    assert trace["public_answer"]["evidence_parent_ids"] == ["p1"]
+
+
+def test_controlled_outage_preserves_public_text_but_has_no_model_answer():
+    from agentic_rag.query.routing_policy import technical_failure
+
+    run, state = observed()
+    policy = technical_failure("retrieval_unavailable")
+    reply = {"segments": [{"kind": "content", "text": "暂时无法检索。"}]}
+    state.update(route={"route": "chat"}, response_mode="technical_error",
+                 policy_decision=policy.model_dump(mode="json"), answer=reply)
+    run.update(route="chat", answer={**reply, "route": "chat", "runtime_config_snapshot_id": SNAPSHOT.snapshot_id})
+    trace = project_case_trace(run, state, snapshot_id=SNAPSHOT.snapshot_id)
+    assert trace["terminal_status"] == "completed"
+    assert trace["outcome"] == "retrieval_unavailable"
+    assert trace["answer_origin"] == "controlled_response"
+    assert trace["answer"] == "暂时无法检索。"
+    assert trace["quality_status"] is None
+
+
+def test_late_parent_hydration_is_unknown_until_observed():
+    from evals.trace_v2 import project_retrieval_round
+
+    _, state = observed()
+    raw = state["retrieval_batches"][0]["observation"]
+    raw.update(selected_parent_ids=[], hydrated_parent_ids=[])
+    kwargs = dict(ordinal=0, query="lookup", target_ids=["a"], degraded_components=("reranker",),
+                  user_id="u1", snapshot=SNAPSHOT)
+    missing = project_retrieval_round(raw, parent_ids=None, **kwargs)
+    assert missing["stage_status"]["parent"] == "unknown"
+    assert missing["stage_status"]["rerank"] == "fallback"
+    actual = project_retrieval_round(raw, parent_ids=["p1"], **kwargs)
+    assert actual["parent_ids"] == ["p1"]
+    assert actual["observation"]["hydrated_parent_ids"] == []
+    with pytest.raises(ValueError):
+        project_retrieval_round(raw, parent_ids=["invented"], **kwargs)
+    raw["stages"].pop("bm25")
+    with pytest.raises(ValueError):
+        project_retrieval_round(raw, parent_ids=None, **kwargs)
+
+
+def test_approved_tool_projection_passes_quality_without_document_audit():
+    from tests.unit.query.test_tool_answers import build, result
+
+    run, state = observed()
+    reply = build([result(tool_id="local.calculator", source_kind="calculation", data={"value": 42})])
+    state.update(route={"route": "chat"}, answer=reply)
+    run.update(route="chat", answer={**reply, "runtime_config_snapshot_id": SNAPSHOT.snapshot_id})
+    trace = project_case_trace(run, state, snapshot_id=SNAPSHOT.snapshot_id)
+    assert trace["quality_status"] == "passed"
+    assert trace["public_answer"]["tool_audited"] and not trace["public_answer"]["audited"]
+
+
+def test_checkpoint_citations_must_resolve_against_the_actual_packed_manifest():
+    run, state = observed()
+    entry = dict(evidence_id="e", parent_id="p1", document_id="d1", document_version_id="v1", ast_locator="section")
+    state["packed_context"].update(manifest={"e": entry}, token_count=3,
+        items=[dict(entry, content="actual evidence", covered_target_ids=[])])
+    state["answer"]["segments"][0]["evidence_ids"] = ["e"]
+    assert project_case_trace(run, state, snapshot_id=SNAPSHOT.snapshot_id)["cited_evidence_ids"] == ["e"]
+    state["packed_context"]["manifest"]["e"]["parent_id"] = "unrelated"
+    with pytest.raises(ValueError, match="manifest"):
+        project_case_trace(run, state, snapshot_id=SNAPSHOT.snapshot_id)
+    state["packed_context"]["manifest"]["e"]["parent_id"] = "p1"
+    state["answer"]["segments"][0]["evidence_ids"] = ["not_sent"]
+    with pytest.raises(ValueError, match="citation"):
+        project_case_trace(run, state, snapshot_id=SNAPSHOT.snapshot_id)

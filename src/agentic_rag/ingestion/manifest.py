@@ -125,7 +125,7 @@ def child_identity_digest(identities) -> str:
 def validate_context_artifacts(manifest, artifacts, identity):
     """Re-read every artifact and original source before embedding/publication."""
     from agentic_rag.ingestion.assembler import CanonicalAst
-    from agentic_rag.ingestion.chunker import ParentChunk, resolve_ast_locator
+    from agentic_rag.ingestion.chunker import ParentChunk, verify_chunk_sources
     from agentic_rag.ingestion.contextualization.sources import SourceCatalog
     from agentic_rag.models.contextual import ContextArtifact
 
@@ -154,6 +154,7 @@ def validate_context_artifacts(manifest, artifacts, identity):
     for parent in parents:
         if (parent.user_id, parent.document_id, parent.document_version_id) != identity:
             raise ValueError("context parent identity mismatch")
+        verify_chunk_sources(ast, parent)
         for child in parent.children:
             if (
                 child.user_id,
@@ -165,10 +166,7 @@ def validate_context_artifacts(manifest, artifacts, identity):
             if rep is None:
                 raise ValueError("context manifest contains legacy child")
             rep.require_persisted()
-            if (
-                rep.build_fingerprint != manifest.build_fingerprint
-                or resolve_ast_locator(ast, child.ast_locator) != child.content
-            ):
+            if rep.build_fingerprint != manifest.build_fingerprint:
                 raise ValueError("context original source or build differs")
             artifact = ContextArtifact.model_validate(
                 artifacts.read_json(rep.context_ref)

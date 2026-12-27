@@ -118,14 +118,14 @@
         polling = false,
         initial = true;
       let lastId = Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0;
-      let answerV2 = false, answerEpoch = 1, answerSeq = 0, latestRun = null, latestAnswer = null;
+      let supervisorStream = false, answerEpoch = 1, answerSeq = 0, latestRun = null, latestAnswer = null;
       const check = async () => {
         const run = await api.getRun(runId, signal);
         if (signal?.aborted) return;
         if (run.run_id !== runId) throw new Error("Run identity mismatch");
-        answerV2 = run.answer_protocol_version === "answer-v2";
+        supervisorStream = ["answer-v2", "answer-v3"].includes(run.answer_protocol_version);
         latestRun = run;
-        if (answerV2 && run.answer && (run.answer.epoch > answerEpoch || (run.answer.epoch === answerEpoch && run.answer.seq >= answerSeq))) {
+        if (supervisorStream && run.answer && (run.answer.epoch > answerEpoch || (run.answer.epoch === answerEpoch && run.answer.seq >= answerSeq))) {
           latestAnswer = run.answer; answerEpoch = run.answer.epoch; answerSeq = run.answer.seq;
         }
         finished = TERMINAL.has(run.status);
@@ -140,7 +140,7 @@
           cache: "no-store",
           headers: {
             Accept: "text/event-stream",
-            "Last-Event-ID": answerV2 ? `${answerEpoch}:${answerSeq}` : String(lastId),
+            "Last-Event-ID": supervisorStream ? `${answerEpoch}:${answerSeq}` : String(lastId),
           },
         });
         if (!response.ok)
@@ -179,16 +179,16 @@
               } catch (_) {
                 continue;
               }
-              if (answerV2) {
+              if (supervisorStream) {
                 const [ep, sq] = rawId.split(":").map(Number);
                 if (payload?.run_id !== runId || !Number.isSafeInteger(ep) || !Number.isSafeInteger(sq) || ep < answerEpoch || (ep === answerEpoch && sq <= answerSeq)) continue;
                 if (ep > answerEpoch) { latestAnswer = null; answerSeq = 0; }
                 answerEpoch = ep; answerSeq = sq; failures = 0;
                 onConnection("connected");
                 if (type === "answer.delta" && typeof payload.text === "string") {
-                  latestAnswer = { protocol_version: "answer-v2", epoch: ep, seq: sq, text: "", stream_status: "streaming", faithfulness: "pending", mode: payload.mode || "partial", evidence_assessments: [], analysis_assessments: [], evidence_ids: [], limitations: [], ...latestAnswer };
+                  latestAnswer = { protocol_version: latestRun.answer_protocol_version, epoch: ep, seq: sq, text: "", stream_status: "streaming", faithfulness: "pending", mode: payload.mode || "partial", evidence_assessments: [], analysis_assessments: [], evidence_ids: [], limitations: [], ...latestAnswer };
                   latestAnswer = { ...latestAnswer, epoch: ep, seq: sq, text: latestAnswer.text + payload.text, stream_status: "streaming" };
-                  await onRun({ ...latestRun, run_id: runId, status: "running", answer_protocol_version: "answer-v2", answer: latestAnswer });
+                  await onRun({ ...latestRun, run_id: runId, status: "running", answer_protocol_version: latestRun.answer_protocol_version, answer: latestAnswer });
                 } else if (payload.run) {
                   latestRun = payload.run; latestAnswer = payload.run.answer;
                   finished = TERMINAL.has(payload.run.status);

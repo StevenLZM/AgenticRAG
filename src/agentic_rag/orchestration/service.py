@@ -6,17 +6,22 @@ from typing import Any
 
 from redis.exceptions import RedisError
 from sqlalchemy import and_, exists, inspect, or_, select, update
+from sqlalchemy.engine import RowMapping
 
+from agentic_rag.domain.models import UserScope
 from agentic_rag.orchestration import schema
 from agentic_rag.orchestration.coordinator import Coordinator
 from agentic_rag.orchestration.store import CoordinationStore
 from agentic_rag.orchestration.store_sql import INITIAL_STREAM, RESULT_STREAM, WAKE_STREAM, now, utc
+from agentic_rag.persistence.conversations import SqlAlchemyConversationReader
 from agentic_rag.persistence.redis_queue import StreamBroker
 from agentic_rag.persistence.repositories import agent_runs, task_outbox
+from agentic_rag.query.routing_context import RoutingContextUnavailable
 from agentic_rag.runtime.models import RuntimeConfigSnapshot
 
 log = logging.getLogger(__name__)
 LISTENER_GROUP = "supervisor-reception-v1"
+SUPERVISOR_VERSIONS = ("supervisor-v1", "supervisor-v2")
 
 
 async def check_schema(engine: Any) -> None:
@@ -40,7 +45,7 @@ class CoordinationService:
     async def receive(self) -> None:
         for stream in (INITIAL_STREAM, RESULT_STREAM, WAKE_STREAM):
             messages = [*await self.broker.reclaim(stream, LISTENER_GROUP, self.worker_id, 30_000),
-                        *await self.broker.consume(stream, LISTENER_GROUP, self.worker_id, 1)]
+                        *await self.broker.consume(stream, LISTENER_GROUP, self.worker_id, None)]
             for message in messages:
                 if stream == RESULT_STREAM:
                     await self.store.receive_result(message.aggregate_id)
@@ -53,40 +58,69 @@ class CoordinationService:
                 # broker question, tenant, snapshot or task description.
                 await self.broker.ack(stream, LISTENER_GROUP, message.id)
 
-    async def reconcile_public_runs(self) -> None:
+    async def _initialize_public_run(self, row: RowMapping) -> bool:
+        snapshot = RuntimeConfigSnapshot.model_validate(row["runtime_config_snapshot"])
+        deadline = utc(row["created_at"]) + timedelta(seconds=snapshot.query_run_timeout_seconds)
+        history: tuple[dict[str, Any], ...] = ()
+        if snapshot.orchestration_version == "supervisor-v2" and snapshot.evaluation is None and row["thread_id"]:
+            # Freeze public dialogue once on admission, without retrieving
+            # memories or copying prior evidence into the new Run.
+            try:
+                context = await SqlAlchemyConversationReader(self.store.session_factory).load(
+                    UserScope(user_id=row["user_id"]), run_id=row["id"], thread_id=row["thread_id"],
+                )
+            except RoutingContextUnavailable:
+                # Retry this Run on the next tick. After its deadline the store
+                # records a terminal timeout without dispatching any work.
+                async with self.store.session_factory() as db:
+                    if await now(db) < deadline:
+                        return False
+            else:
+                history = tuple(turn.model_dump(mode="json") for turn in context.history)
+        return await self.store.initialize(
+            run_id=row["id"], user_id=row["user_id"], question=row["question"],
+            snapshot=snapshot, absolute_deadline=deadline, history=history,
+        )
+
+    async def reconcile_public_runs(self) -> bool:
         async with self.store.session_factory() as db:
             # Filter before LIMIT: historical legacy/cancelled rows must not
             # permanently displace new supervisor Runs from reconciliation.
             active_coordination = exists(select(schema.runs.c.id).where(
-                schema.runs.c.id == agent_runs.c.id, schema.runs.c.status.in_(("active", "finalizing")),
+                schema.runs.c.id == agent_runs.c.id, schema.runs.c.user_id == agent_runs.c.user_id,
+                schema.runs.c.status.in_(("active", "finalizing")),
             ))
-            rows = (await db.execute(select(agent_runs).where(
-                agent_runs.c.runtime_config_snapshot["orchestration_version"].as_string() == "supervisor-v1",
+            initialized = exists(select(schema.runs.c.id).where(schema.runs.c.id == agent_runs.c.id))
+            rows = (await db.execute(select(agent_runs, initialized.label("initialized")).where(
+                agent_runs.c.runtime_config_snapshot["orchestration_version"].as_string().in_(SUPERVISOR_VERSIONS),
                 or_(agent_runs.c.status.in_(("queued", "running", "cancel_requested")),
                     and_(agent_runs.c.status == "cancelled", active_coordination)),
             ).order_by(agent_runs.c.created_at).limit(500))).mappings().all()
             notices = (await db.execute(select(task_outbox).where(task_outbox.c.stream_name == INITIAL_STREAM, task_outbox.c.status == "pending").limit(100))).mappings().all()
         for row in rows:
-            raw = row["runtime_config_snapshot"]
-            if raw.get("orchestration_version") != "supervisor-v1":
-                continue
-            snapshot = RuntimeConfigSnapshot.model_validate(raw)
             if row["status"] in ("cancel_requested", "cancelled"):
                 try:
                     await self.store.cancel(row["id"], row["user_id"])
                 except KeyError:
                     pass
-            else:
-                admitted = await self.store.initialize(run_id=row["id"], user_id=row["user_id"], question=row["question"], snapshot=snapshot,
-                                                       absolute_deadline=utc(row["created_at"]) + timedelta(seconds=snapshot.query_run_timeout_seconds))
-                if not admitted:
-                    continue
+            elif not row["initialized"] and not await self._initialize_public_run(row):
+                continue
             try:
                 current = await self.store.read_run(row["id"])
             except Exception:
                 if row["status"] == "cancelled":
                     continue
                 raise
+            # Replays skip initialize(), so recheck the same ownership and
+            # question binding before projecting anything into public storage.
+            if current["user_id"] != row["user_id"] or current["data"]["question"] != row["question"]:
+                async with self.store.session_factory.begin() as db:
+                    await db.execute(update(agent_runs).where(
+                        agent_runs.c.id == row["id"], agent_runs.c.user_id == row["user_id"],
+                        agent_runs.c.status.in_(("queued", "running", "cancel_requested")),
+                    ).values(status="failed", active_slot=None, error_code="RUN_IDENTITY_CONFLICT",
+                             answer=None, answer_sources=None, finished_at=await now(db)))
+                continue
             state = current["status"]
             public_status = "running" if state in ("active", "finalizing") else state
             public_answer, sources = None, None
@@ -108,10 +142,13 @@ class CoordinationService:
             async with self.store.session_factory.begin() as db:
                 await db.execute(update(task_outbox).where(task_outbox.c.id == notice["id"]).values(status="dispatched"))
 
-    async def tick(self, *, public_runs: bool = True) -> None:
+        return bool(rows or notices)
+
+    async def tick(self, *, public_runs: bool = True) -> bool:
+        public_pending = False
         if public_runs:
             try:
-                await self.reconcile_public_runs()
+                public_pending = await self.reconcile_public_runs()
             except (RedisError, OSError, ConnectionError, TimeoutError):
                 log.warning("Initial notifications unavailable; continuing SQL reconciliation")
         await self.store.recover()
@@ -128,15 +165,17 @@ class CoordinationService:
             await self.receive()
         except (RedisError, OSError, ConnectionError, TimeoutError):
             log.warning("Redis notifications unavailable; SQL reconciliation completed")
+        return bool(public_pending or unreceived or runs)
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
+            active = False
             try:
-                await self.tick()
+                active = await self.tick()
             except Exception as error:
                 # SQL exception reprs can contain bound private JSON payloads.
                 log.error("Coordination tick failed; durable state retained; error=%s", type(error).__name__)
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=1)
+                await asyncio.wait_for(stop_event.wait(), timeout=0.1 if active else 0.25)
             except TimeoutError:
                 pass

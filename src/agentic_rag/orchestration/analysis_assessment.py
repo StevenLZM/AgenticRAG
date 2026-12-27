@@ -1,12 +1,15 @@
 """Separate analytical acceptance, tied to exact evidence dependency versions."""
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, create_model, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agentic_rag.orchestration import schema
-from agentic_rag.orchestration.agents import AnalysisResult, CalculationRequest, EvidenceInput, Execution, calculate, validate_findings
+from agentic_rag.orchestration.agents import (
+    AnalysisResult, CalculationRequest, EvidenceInput, Execution, calculate, policy_analysis, validate_findings,
+)
 from agentic_rag.orchestration.contracts import Contract, Gap, Key, TaskSpec, content_hash
 from agentic_rag.orchestration.store_sql import enqueue
 
@@ -30,25 +33,58 @@ async def load_inputs(db: AsyncSession, references: dict[str, str]) -> list[Evid
     return values
 
 
+def _review_schema(task: TaskSpec, result: AnalysisResult, digest: str) -> type[AnalysisAssessment]:
+    """Bind each model reply before the gateway closes its one repair opportunity."""
+    def check_review(self: AnalysisAssessment) -> AnalysisAssessment:
+        validate_assessment(task, result, self)
+        return self
+
+    # The stored contract still requires a digest. A fresh review inherits
+    # the exact result supplied to this call; reject conflicting echoes.
+    return create_model(
+        AnalysisAssessment.__name__,
+        __base__=AnalysisAssessment,
+        __validators__=dict[str, Any](check_review=model_validator(mode="after")(check_review)),
+        result_hash=(SkipJsonSchema[str], Field(default_factory=lambda: digest)),
+    )
+
+
 async def assess(task: TaskSpec, result: AnalysisResult, inputs: list[EvidenceInput], execution: Execution) -> AnalysisAssessment:
+    digest = content_hash(result)
     assessment = await execution.structured("analysis_assessment", {
-        "task": task.model_dump(mode="json"), "result": result.model_dump(mode="json"), "result_hash": content_hash(result),
-        "evidence": [i.model_dump(mode="json") for i in inputs],
+        "task": task.model_dump(mode="json"), "result": result.model_dump(mode="json"), "result_hash": digest,
+        "review_criteria": [c.id for c in task.criteria],
+        "evidence": [i.for_model() for i in inputs],
         "user_question": getattr(execution, "question", ""),
-        "instructions": "Verify conclusions, operand attribution, period ordering, units, scope and every required criterion. Calculator success alone is not factual acceptance. Assess semantic support across structured calculations, verbatim operands, accepted evidence and the original user question. A verified expression satisfies an equivalent formula requirement; final prose/table formatting is performed later by the answer stage. Do not reject solely because that prose is not yet rendered. Return needs_input with directed gaps for unsupported facts, incomparable operands or reasoning.",
-    }, AnalysisAssessment, light=True)
+        "instructions": (
+            "Use only IDs from review_criteria for supported_criteria and gaps[].criterion_id. "
+            "Do not substitute retrieval criteria, task keys or calculation IDs. Omit the server-owned result_hash. "
+            "Verify conclusions, operand attribution, period ordering, units, scope and every required criterion. "
+            "Calculator success alone is not factual acceptance. Assess semantic support across structured calculations, "
+            "verbatim operands, accepted evidence and the original user question. A verified expression satisfies an "
+            "equivalent formula requirement; final prose/table formatting is performed later by the answer stage. "
+            "Do not reject solely because that prose is not yet rendered. Return needs_input with directed gaps for "
+            "unsupported facts, incomparable operands or reasoning. Accept only a completed result with all required "
+            "criteria explicitly listed as supported and no gaps."
+        ),
+    }, _review_schema(task, result, digest), light=True)
     validate_assessment(task, result, assessment)
-    return assessment
+    return AnalysisAssessment.model_validate(assessment.model_dump())
 
 
 def validate_assessment(task: TaskSpec, result: AnalysisResult, assessment: AnalysisAssessment) -> None:
     if assessment.result_hash != content_hash(result):
-        raise ValueError("analysis assessment input mismatch")
+        raise ValueError("analysis assessment input mismatch: omit result_hash, which is bound by the server")
     allowed = {c.id for c in task.criteria}
     if not set(assessment.supported_criteria) <= allowed or any(g.criterion_id not in allowed for g in assessment.gaps):
-        raise ValueError("analysis assessment exceeds criterion scope")
-    if assessment.decision == "accepted" and (result.status != "completed" or assessment.gaps or not {c.id for c in task.criteria if c.required} <= set(assessment.supported_criteria)):
-        raise ValueError("analysis acceptance lacks complete supported criteria")
+        raise ValueError(f"analysis assessment exceeds criterion scope: use only {sorted(allowed)} in supported_criteria and gaps")
+    if assessment.decision == "accepted":
+        if result.status != "completed" or assessment.gaps:
+            raise ValueError("analysis acceptance requires a completed result without gaps: use needs_input")
+        missing = {c.id for c in task.criteria if c.required}.difference(assessment.supported_criteria)
+        if missing:
+            raise ValueError(f"analysis acceptance lacks supported criteria {sorted(missing)}: "
+                             "include only verified IDs in supported_criteria or return needs_input")
 
 
 async def complete_analysis(db: AsyncSession, run: dict[str, Any], item: dict[str, Any], result_id: str, payload: dict[str, Any]) -> None:
@@ -60,6 +96,13 @@ async def complete_analysis(db: AsyncSession, run: dict[str, Any], item: dict[st
                 or result.round_id != task["round_id"] or result.dependency_results != item["payload"]["dependency_results"]):
             raise ValueError("analysis identity or dependency mismatch")
         inputs = await load_inputs(db, result.dependency_results)
+        if not run["data"].get("business_context"):
+            expected = policy_analysis(
+                spec, inputs, run["data"]["question"], dependency_results=result.dependency_results,
+                task_revision=result.task_revision, input_version=result.input_version, round_id=result.round_id,
+            )
+            if expected is not None and expected != result:
+                raise ValueError("policy analysis differs from the approved period sources")
         allowed = {ref for i in inputs for c in i.grade.coverage if c.status == "supported" for ref in c.evidence_refs}
         if any(o.source_kind == "user_input" for c in result.calculations for o in c.operands):
             allowed.add("query")

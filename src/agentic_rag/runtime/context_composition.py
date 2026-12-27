@@ -121,7 +121,7 @@ def build_contextualizer(container, settings, tokenizer):
         LimitedContextModel,
     )
     from agentic_rag.ingestion.contextualization.gateway import GatewayContextModel
-    from agentic_rag.runtime.query_composition import build_query_snapshot, _credential
+    from agentic_rag.runtime.shared_composition import build_query_snapshot, _credential
 
     loaded = getattr(tokenizer, "tokenizer", None)
     if (

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch the single durable Query Worker.
+"""Launch the legacy QueryGraph worker for an explicitly selected deployment.
 
 Project deployments must inject query graph dependencies explicitly: they own
 model and retrieval adapters and must never be constructed from stream input.
@@ -181,8 +181,15 @@ async def run(
 
 
 def main() -> int:
+    settings = get_settings()
+    if settings.supervisor_enabled:
+        raise SystemExit(
+            "Supervisor is enabled. Start scripts/run_agent_worker.py --role coordinator "
+            "and scripts/run_agent_worker.py --role all in separate processes. "
+            "Only legacy QueryGraph deployments use AGENTIC_RAG_SUPERVISOR_ENABLED=false."
+        )
     try:
-        asyncio.run(run(get_settings()))
+        asyncio.run(run(settings))
     except KeyboardInterrupt:
         return 0
     return 0

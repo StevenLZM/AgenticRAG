@@ -34,6 +34,17 @@ def test_snapshot_checks_full_members_and_fingerprint_all_configuration():
         "gold", frozen.snapshot_id, "config2", "judge", ["case"])
 
 
+def test_live_fingerprint_ignores_storage_order_but_retains_content_changes():
+    live = snapshot_payload()
+    frozen = CorpusSnapshot.model_validate(live)
+    expected = compare_live_snapshot(frozen, live)["live_fingerprint"]
+    live["children"].reverse()
+    assert compare_live_snapshot(frozen, live)["live_fingerprint"] == expected
+    assert live["children"][0]["child_id"] == "c2"
+    live["children"][0]["content"] = "changed"
+    assert compare_live_snapshot(frozen, live, mode="robustness")["live_fingerprint"] != expected
+
+
 def test_robustness_retains_drift_instead_of_relabelling_cases():
     frozen = CorpusSnapshot.model_validate(snapshot_payload())
     live = snapshot_payload()

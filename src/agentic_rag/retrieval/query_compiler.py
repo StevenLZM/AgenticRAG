@@ -55,6 +55,45 @@ def _literal_mentions(text: str) -> tuple[ScopeResolution, ...]:
     return tuple(found)
 
 
+def single_identifier(text: str) -> str | None:
+    """Return a unique literal hyphenated key, excluding calendar dates and prose."""
+    keys = {
+        token for token in re.findall(r"[A-Za-z0-9_-]+", text)
+        if re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+", token)
+        and re.search("[A-Za-z]", token) and re.search("[0-9]", token)
+    }
+    return next(iter(keys)) if len(keys) == 1 else None
+
+
+def single_company(text: str) -> str | None:
+    """A literal ranking hint only. An ambiguous comparison has no single target."""
+    if text.count("公司") != 1 or re.search(r"(?:哪|这|那|某|几)家公司", text):
+        return None
+    mentions = _literal_mentions(re.sub(r"^(?:检索|查找|搜索|查阅)\s*", "", text.strip()))
+    return next((m.value for m in mentions if m.field == "company" and m.resolution_status == "resolved"), None)
+
+
+def preserve_company(query: str, question: str) -> str:
+    """Keep an explicit company when a legacy planner shortens its search terms."""
+    company = single_company(question)
+    if not company or query.count("公司") > 1:
+        return query
+    other = single_company(query)
+    if other == company:
+        return query
+    # Do not rewrite an unrelated company into a single-company query.
+    if company in query:
+        suffix = query.replace(company, "", 1).strip()
+    elif other and company.endswith(other):
+        suffix = query.replace(other, "", 1).strip()
+    elif "公司" in query:
+        return query
+    else:
+        suffix = query
+    focused = f"{company} {suffix}".strip()
+    return focused if len(focused) <= 8000 else query
+
+
 class QueryCompiler:
     def __init__(
         self,

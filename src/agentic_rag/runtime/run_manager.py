@@ -9,6 +9,7 @@ from typing import Protocol, cast
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agentic_rag.domain.models import RunStatus, UserScope
+from agentic_rag.orchestration.store_sql import INITIAL_STREAM
 from agentic_rag.domain.chat_sessions import IdempotencyConflict, SessionBusy, SessionNotFound, request_uuid
 from agentic_rag.persistence.chat_sessions import SqlAlchemyChatSessionRepository
 from agentic_rag.persistence.repositories import (
@@ -130,6 +131,9 @@ class TransactionalRunRepository:
         *, question: str = "", transaction: AsyncSession | None = None,
         client_request_id: str | None = None,
     ) -> QueryRun:
+        stream = self._outbox_stream_name or (
+            INITIAL_STREAM if snapshot.orchestration_version is not None else DEFAULT_QUERY_OUTBOX_STREAM
+        )
         if transaction is not None:
             return await SqlAlchemyRunRepository(transaction).create_queued(
                 scope,
@@ -138,9 +142,7 @@ class TransactionalRunRepository:
                 question=question,
                 client_request_id=client_request_id,
                 transaction=transaction,
-                outbox_stream_name=(
-                    self._outbox_stream_name or ("agenticrag:jobs:supervisor" if snapshot.orchestration_version == "supervisor-v1" else DEFAULT_QUERY_OUTBOX_STREAM)
-                ),
+                outbox_stream_name=stream,
             )
         async with self._factory.begin() as session:
             return await SqlAlchemyRunRepository(session).create_queued(
@@ -149,9 +151,7 @@ class TransactionalRunRepository:
                 snapshot,
                 question=question,
                 client_request_id=client_request_id,
-                outbox_stream_name=(
-                    self._outbox_stream_name or ("agenticrag:jobs:supervisor" if snapshot.orchestration_version == "supervisor-v1" else DEFAULT_QUERY_OUTBOX_STREAM)
-                ),
+                outbox_stream_name=stream,
             )
 
     async def get(self, run_id: str, scope: UserScope) -> QueryRun | None:

@@ -5,6 +5,8 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict
 
+from agentic_rag.observability.provider_usage import provider_request, usage_fields
+
 
 class ModelStreamEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -35,54 +37,58 @@ async def stream_model(gateway: Any, call: Any) -> AsyncIterator[ModelStreamEven
                 kwargs.update(call.thinking_options("chat"))
                 if call.max_output_tokens is not None:
                     kwargs["max_tokens"] = call.max_output_tokens
-                provider = await cast(Any, chat).create(**kwargs)
+                create = cast(Any, chat).create
             elif protocol in ("auto", "responses") and callable(_get(responses, "create")):
                 protocol = "responses"
                 kwargs["input"] = list(call.messages)
                 kwargs.update(call.thinking_options("responses"))
                 if call.max_output_tokens is not None:
                     kwargs["max_output_tokens"] = call.max_output_tokens
-                provider = await cast(Any, responses).create(**kwargs)
+                create = cast(Any, responses).create
             else:
                 raise ModelProtocolError("provider does not support selected streaming protocol")
-            completed = False
-            usage: Any = {}
-            model = call.requested_model
-            async for event in provider:
-                text = ""
-                if protocol == "chat":
-                    model = _get(event, "model") or model
-                    if _get(event, "usage") is not None:
-                        usage = event
-                    choices = cast(list[Any], _get(event, "choices") or [])
-                    for choice in choices:
-                        delta = _get(choice, "delta")
-                        value = _get(delta, "content")
-                        if isinstance(value, str):
-                            text += value
-                        finish = _get(choice, "finish_reason")
-                        if finish is not None:
-                            if finish != "stop":
-                                raise RuntimeError(f"provider terminal reason: {finish}")
-                            completed = True
-                else:
-                    kind = _get(event, "type")
-                    if kind == "response.output_text.delta":
-                        text = str(_get(event, "delta") or "")
-                    elif kind == "response.completed":
-                        response = _get(event, "response")
-                        if _get(response, "status") not in (None, "completed"):
-                            raise RuntimeError("provider terminal response is incomplete")
-                        completed, usage = True, response
-                        model = _get(response, "model") or model
-                    elif kind in ("response.failed", "response.incomplete", "error"):
-                        raise RuntimeError("provider terminal response failed")
-                if text:
-                    yield ModelStreamEvent(kind="delta", text=text, actual_model=model)
-            if not completed:
-                raise RuntimeError("provider EOF without terminal completion")
+            async with provider_request("llm", call.requested_model, stream_create=create) as receipt:
+                provider = await create(**kwargs)
+                completed = False
+                usage: Any = {}
+                model: Any = None
+                async for event in provider:
+                    text = ""
+                    if protocol == "chat":
+                        model = _get(event, "model") or model
+                        if _get(event, "usage") is not None:
+                            usage = event
+                        choices = cast(list[Any], _get(event, "choices") or [])
+                        for choice in choices:
+                            delta = _get(choice, "delta")
+                            value = _get(delta, "content")
+                            if isinstance(value, str):
+                                text += value
+                            finish = _get(choice, "finish_reason")
+                            if finish is not None:
+                                if finish != "stop":
+                                    raise RuntimeError(f"provider terminal reason: {finish}")
+                                completed = True
+                    else:
+                        kind = _get(event, "type")
+                        if kind == "response.output_text.delta":
+                            text = str(_get(event, "delta") or "")
+                        elif kind == "response.completed":
+                            response = _get(event, "response")
+                            if _get(response, "status") not in (None, "completed"):
+                                raise RuntimeError("provider terminal response is incomplete")
+                            completed, usage = True, response
+                            model = _get(response, "model") or model
+                        elif kind in ("response.failed", "response.incomplete", "error"):
+                            raise RuntimeError("provider terminal response failed")
+                    if text:
+                        yield ModelStreamEvent(kind="delta", text=text, actual_model=model or call.requested_model)
+                if not completed:
+                    raise RuntimeError("provider EOF without terminal completion")
+                if receipt is not None:
+                    receipt.update(usage_fields(usage, "llm"), actual_model=model)
             gateway._circuit.record_success()
-            yield ModelStreamEvent(kind="completed", actual_model=model,
+            yield ModelStreamEvent(kind="completed", actual_model=model or call.requested_model,
                                    input_tokens=_usage_value(usage, "input_tokens", "prompt_tokens"),
                                    output_tokens=_usage_value(usage, "output_tokens", "completion_tokens"))
     except Exception:

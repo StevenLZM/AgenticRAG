@@ -1,4 +1,4 @@
-"""Scoped answer-v2 projection and replay, sharing existing Run authorization."""
+"""Scoped Supervisor answer projection and replay, sharing existing Run authorization."""
 import asyncio
 from dataclasses import replace
 import json
@@ -10,7 +10,7 @@ from sqlalchemy.exc import NoResultFound
 from agentic_rag.api.errors import ApiException
 from agentic_rag.domain.models import RunStatus
 from agentic_rag.orchestration.store import CoordinationStore
-from agentic_rag.orchestration.streaming import public_answer, read_chunks
+from agentic_rag.orchestration.streaming import SUPERVISOR_ANSWER_PROTOCOLS, public_answer, read_chunks
 
 
 def store_for(request: Request) -> CoordinationStore:
@@ -20,7 +20,7 @@ def store_for(request: Request) -> CoordinationStore:
 
 
 async def project_run(request: Request, run):
-    if run.runtime_config_snapshot.get("answer_protocol_version") != "answer-v2":
+    if run.runtime_config_snapshot.get("answer_protocol_version") not in SUPERVISOR_ANSWER_PROTOCOLS:
         return run
     try:
         durable = await store_for(request).read_run(run.id)

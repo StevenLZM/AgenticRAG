@@ -37,6 +37,75 @@ async def test_invalid_full_answer_decision_is_consumed_and_replanned(store):
     assert len(await store.list_ready("supervisor")) == 1
 
 
+async def test_cross_group_retrieval_dependency_is_rejected_and_replanned_atomically(store):
+    await complete(store, "route", {"kind": "research", "reason": "sequential lookups", "requires_calculation": False, "multiple_targets": True})
+    work, = await store.list_ready("supervisor")
+    first = {**task_payload("entity"), "objective": "Identify the subsidiary."}
+    second = task_payload("revenue", dependencies=[{"task_key": "entity"}])
+    rejected = await complete(store, "supervisor", {"input_hash": work["payload"]["input_hash"], "decision": {
+        "action": "dispatch", "reason": "Look up revenue using the subsidiary name.",
+        "plan": {"tasks": [first, second], "groups": [group_payload("entity"), {**group_payload("revenue"), "key": "g2"}]},
+    }})
+
+    state = (await store.read_run("run-1"))["data"]
+    assert rejected not in state["pending_results"]
+    assert not state["tasks"] and not state["groups"]
+    assert not await store.list_ready("retrieval")
+    assert state["budget"]["assessments"]["used"] == 0
+    feedback = state["feedback"][-1]
+    assert feedback["decision_rejected"] == "ValueError"
+    assert "dependencies=[]" in feedback["reason"] and "feedback" in feedback["reason"]
+
+    replan, = await store.list_ready("supervisor")
+    assert replan["payload"]["input_hash"] != work["payload"]["input_hash"]
+    await complete(store, "supervisor", {"input_hash": replan["payload"]["input_hash"], "decision": {
+        "action": "dispatch", "reason": "Identify the subsidiary first.",
+        "plan": {"tasks": [first], "groups": [group_payload("entity")]},
+    }})
+    ready, = await store.list_ready("retrieval")
+    assert ready["payload"]["task_key"] == "entity"
+    assert not await store.list_ready("supervisor")
+
+
+async def test_restart_reports_legacy_waiting_retrieval_once_and_preserves_upstream(store, monkeypatch):
+    from agentic_rag.orchestration.coordinator import Coordinator
+    from tests.unit.orchestration.test_store import finish_candidate, prepare_and_grade
+
+    plan = DispatchPlan.model_validate({
+        "tasks": [task_payload("r1"), task_payload("r2", dependencies=[{"task_key": "r1"}])],
+        "groups": [group_payload("r1"), {**group_payload("r2"), "key": "g2"}],
+    })
+    # Recreate the durable state written by the earlier dispatch validator.
+    with monkeypatch.context() as legacy:
+        legacy.setattr("agentic_rag.orchestration.dispatch.validate_dispatch", lambda *_: None)
+        upstream, = await store.submit_plan("run-1", "legacy", 0, plan)
+    await finish_candidate(store, upstream, "r1")
+    grade = await prepare_and_grade(store)
+    await store.accept_grade("run-1", "g1", grade)
+
+    for _ in range(2):
+        await Coordinator(type(store)(store.session_factory)).advance("run-1")
+    run = await store.read_run("run-1")
+    data = run["data"]
+    assert data["tasks"]["r1"]["accepted_ref"] == grade
+    assert data["tasks"]["r2"]["state"] == "blocked"
+    message, = data["feedback"]
+    assert message["task_key"] == "r2" and "dependencies=[]" in message["reason"]
+    assert not await store.list_ready("retrieval")
+
+    # The blocked member is missing from the join, so grading can finish and
+    # the supervisor gets a chance to replan without waiting for the deadline.
+    missing = await prepare_and_grade(store, group_key="g2", decision="insufficient")
+    await store.receive_result(missing)
+    await Coordinator(store).advance("run-1")
+    assert len(await store.list_ready("supervisor")) == 1
+    run = await store.read_run("run-1")
+    assert run["data"]["groups"]["g2"]["acceptance"] == "rejected"
+    with pytest.raises(ValueError, match="retrieval tasks.*dependencies"):
+        await store.continue_tasks("run-1", "retry", run["version"], "g2", ["r2"],
+                                   [{"criterion_id": "revenue", "description": "Look up the missing revenue"}])
+
+
 async def test_invented_continuation_group_is_rejected_without_poisoning_reception(store):
     await complete(store, "route", {"kind": "research", "reason": "research", "requires_calculation": False, "multiple_targets": True})
     work = (await store.list_ready("supervisor"))[0]
@@ -121,3 +190,29 @@ async def test_source_revocation_blocks_new_deltas_and_historical_replay(store):
         await append_delta(store, claim, "must not publish")
     with pytest.raises(SourceAccessRevoked):
         await read_chunks(store, "run-1", "user-1", 1, 0)
+
+
+@pytest.mark.parametrize("received", [False, True])
+async def test_completed_decision_cannot_be_rescheduled_before_inbox_reduction(store, received):
+    from agentic_rag.orchestration.coordinator import Coordinator, schedule_supervisor
+    from agentic_rag.orchestration.store_sql import lock_run, save_run
+
+    await complete(store, "route", {"kind": "analysis", "reason": "compare", "requires_calculation": True, "multiple_targets": True})
+    work, = await store.list_ready("supervisor")
+    claim = await store.claim(work["id"], "planner")
+    ref = await store.submit_result(claim, {"input_hash": work["payload"]["input_hash"],
+        "decision": {"action": "dispatch", "reason": "source",
+                     "plan": {"tasks": [task_payload()], "groups": [group_payload("r1")]}}})
+    # A stale wake-up can arrive before receipt, or receipt can race the
+    # coordinator between reduce_inbox and the next acquisition of the Run.
+    if received:
+        await store.receive_result(ref)
+    async with store.session_factory.begin() as db:
+        run = await lock_run(db, "run-1")
+        await schedule_supervisor(db, run)
+        await save_run(db, run)
+    assert not await store.list_ready("supervisor")
+    assert (await store.read_run("run-1"))["data"]["decision_count"] == 1
+    await store.receive_result(ref)
+    await Coordinator(store).advance("run-1")
+    assert len(await store.list_ready("retrieval")) == 1

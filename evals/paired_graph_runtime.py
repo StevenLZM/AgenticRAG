@@ -149,7 +149,7 @@ def project_graph_result(state, *, error_code):
     else:
         answer["status"] = termination
     public = None if error_code else project_public_answer(answer,
-        evidence_parent_ids=(list(dict.fromkeys(i["parent_id"] for i in state.get("evidence", [])))
+        evidence_parent_ids=(list(dict.fromkeys(i["parent_id"] for i in state.get("evidence", []) if i.get("parent_id")))
                              if answer.get("audited") is True else []),
         route=route, runtime_config_snapshot_id=snapshot.snapshot_id if termination == "completed" else None,
         require_audited=termination == "completed" and route != "chat")
@@ -157,16 +157,6 @@ def project_graph_result(state, *, error_code):
            "runtime_config_snapshot_id": snapshot.snapshot_id, "status": "failed" if error_code else "completed",
            "error_code": error_code, "route": route, "answer": public.model_dump(mode="json") if public else None}
     trace = project_case_trace(run, state, snapshot_id=snapshot.snapshot_id)
-    mode = state.get("response_mode")
-    if not error_code and mode in {"technical_error", "clarify", "capability_unavailable"}:
-        trace["answer_origin"] = "controlled_response"
-        if mode == "technical_error":
-            from agentic_rag.query.routing_policy import PolicyDecision, technical_failure
-            policy = PolicyDecision.model_validate(state["policy_decision"])
-            # Revalidate against production's bounded technical failure codes;
-            # preserve the public terminal text, but never score it as model output.
-            technical_failure(policy.reason_code)
-            trace["outcome"] = policy.reason_code
     trace["client_provenance"] = "real_query_graph"
     return trace
 

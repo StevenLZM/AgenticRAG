@@ -8,11 +8,12 @@ from sqlalchemy import select
 
 from agentic_rag.domain.models import UserScope
 from agentic_rag.ingestion.assembler import CanonicalAst
-from agentic_rag.ingestion.chunker import AstLocator
+from agentic_rag.ingestion.chunker import AstLocator, resolve_child_source
 from agentic_rag.ingestion.contextualization.sources import SourceCatalog
 from agentic_rag.ingestion.manifest import VersionManifest, validate_context_artifacts
 from agentic_rag.models.contextual import (
     CanonicalExcerpt,
+    CanonicalSourceRef,
     ContextArtifact,
     ContextArtifactRef,
     EvidenceRequirement,
@@ -211,8 +212,15 @@ class EvidenceRequirementResolver:
         return EvidenceRequirements(entries=tuple(entries))
 
 
-def parent_excerpt_range(parent_locator: str, child_locator: str, content: str):
-    """Resolve a Child's actual Parent offsets and pages from trusted Parent spans.
+def parent_excerpt_range(
+    parent_locator: str,
+    child_locator: str,
+    content: str,
+    *,
+    child_content: str | None = None,
+    content_type: str | None = None,
+) -> tuple[int, int, int | None, int | None]:
+    """Resolve the minimum contiguous Parent range needed to quote a Child.
 
     Opaque legacy locators can designate only the exact whole Parent. They do
     not grant an invented Child offset or a first textual occurrence.
@@ -225,42 +233,26 @@ def parent_excerpt_range(parent_locator: str, child_locator: str, content: str):
         parent = AstLocator.model_validate_json(parent_locator)
         child = AstLocator.model_validate_json(child_locator)
     except ValueError:
-        if parent_locator == child_locator:
+        if (
+            parent_locator == child_locator
+            and not parent_locator.lstrip().startswith("{")
+            and (child_content is None or child_content in content)
+        ):
             return 0, len(content), None, None
         raise ContextSourceViolation("Parent excerpt has no verified coordinates")
-    for span in child.spans:
-        matches = [
-            p
-            for p in parent.spans
-            if p.block_id == span.block_id
-            and p.canonical_path == span.canonical_path
-            and p.char_from <= span.char_from < span.char_to <= p.char_to
-            and p.parent_char_from
-            <= span.parent_char_from
-            < span.parent_char_to
-            <= p.parent_char_to
-        ]
-        if not matches or not any(
-            (p.page_from, p.page_to) == (span.page_from, span.page_to) for p in matches
-        ):
-            raise ContextSourceViolation(
-                "Parent excerpt pages differ from original spans"
-            )
-        # Ordinary spans have an exact affine map between canonical and Parent
-        # offsets. Table header repetition has its own chunker mapping; current
-        # Parent bounds and original page metadata still constrain those rows.
-        if not any(
-            p.table_header_row_to
-            or (
-                span.char_from - p.char_from
-                == span.parent_char_from - p.parent_char_from
-                and span.char_to - p.char_from
-                == span.parent_char_to - p.parent_char_from
-            )
-            for p in matches
-        ):
-            raise ContextSourceViolation("Parent excerpt coordinates disagree")
+    try:
+        resolve_child_source(
+            content, parent, child, child_content, content_type=content_type
+        )
+    except ValueError as error:
+        raise ContextSourceViolation(
+            "Parent excerpt coordinates or rendering disagree"
+        ) from error
+    # A table locator can refer only to body rows. Their meaning also depends
+    # on the repeated header at the beginning of this exact Parent.
     start = child.parent_char_from - parent.parent_char_from
+    if child.spans[0].table_header_row_to:
+        start = 0
     end = child.parent_char_to - parent.parent_char_from
     if not 0 <= start < end <= len(content):
         raise ContextSourceViolation("Parent excerpt range is outside original bytes")
@@ -270,6 +262,34 @@ def parent_excerpt_range(parent_locator: str, child_locator: str, content: str):
         min(span.page_from for span in child.spans),
         max(span.page_to for span in child.spans),
     )
+
+
+def parent_support_range(
+    locator: AstLocator,
+    content: str,
+    ref: CanonicalSourceRef,
+    quote: str,
+) -> tuple[int, int] | None:
+    """Locate this exact supporting quote, even when other blocks repeat it."""
+    for span in locator.spans:
+        if (
+            span.block_id != ref.block_id
+            or span.canonical_path != ref.canonical_path
+            or not span.char_from <= ref.char_from < ref.char_to <= span.char_to
+        ):
+            continue
+        # Table spans start with a repeated header in the Parent but their
+        # canonical coordinates start at the body. The body ends coincide.
+        offset = span.parent_char_to - locator.parent_char_from - span.char_to
+        start, end = ref.char_from + offset, ref.char_to + offset
+        if (
+            (ref.page_from, ref.page_to) != (span.page_from, span.page_to)
+            or not 0 <= start < end <= len(content)
+            or content[start:end] != quote
+        ):
+            raise ContextSourceViolation("support differs from original Parent span")
+        return start, end
+    return None
 
 
 def reconstruct_parent_excerpt(entry, parent):
@@ -282,7 +302,10 @@ def reconstruct_parent_excerpt(entry, parent):
         else parent.ast_locator
     )
     start, end, page_from, page_to = parent_excerpt_range(
-        locator, entry.ast_locator, parent.content
+        locator,
+        entry.ast_locator,
+        parent.content,
+        content_type=getattr(parent, "content_type", None),
     )
     if (
         entry.heading_path != tuple(parent.heading_path)
@@ -366,8 +389,13 @@ class ContextSourceHydrator:
         requirements = []
         loaded = {}
         for hit in hits:
-            if snapshot.expected_representation_version == "context-v1" and hit.representation_version != "context-v1":
-                raise ContextSourceViolation("frozen context-v1 policy cannot accept legacy hit")
+            if (
+                snapshot.expected_representation_version == "context-v1"
+                and hit.representation_version != "context-v1"
+            ):
+                raise ContextSourceViolation(
+                    "frozen context-v1 policy cannot accept legacy hit"
+                )
             if hit.user_id != scope.user_id:
                 raise ContextSourceViolation("source outside scope")
             if query_plan is not None and (
@@ -516,47 +544,31 @@ class ContextSourceHydrator:
                 "Parent locator differs from authoritative Child"
             )
         verified = reconstruct_parent_excerpt(entry, parent)
-        content = verified["verified_content"]
         from agentic_rag.query.evidence_builder import _crop_bounds
 
-        anchor_offset = (
-            anchor.ast_locator.parent_char_from - parent.ast_locator.parent_char_from
-        )
+        parent_locator = parent.ast_locator.model_dump_json()
+        anchor_offset = parent_excerpt_range(
+            parent_locator, entry.ast_locator, parent.content
+        )[0]
         crop_from, crop_to = _crop_bounds(
             parent.content, entry.parent_excerpt_length, anchor_offset
         )
         for child in parent.children:
-            if child.id in entry.source_child_ids and not (
-                crop_from
-                <= child.ast_locator.parent_char_from
-                - parent.ast_locator.parent_char_from
-                < child.ast_locator.parent_char_to - parent.ast_locator.parent_char_from
-                <= crop_to
-            ):
+            if child.id not in entry.source_child_ids:
+                continue
+            start, end, _, _ = parent_excerpt_range(
+                parent_locator, child.ast_locator.model_dump_json(), parent.content
+            )
+            if not crop_from <= start < end <= crop_to:
                 raise ContextSourceViolation(
                     "Parent crop drops selected Child coordinates"
                 )
         for source_ref in entry.support_source_refs:
             text = catalog.verify_source(source_ref)
-            if text not in content or not any(
-                span.block_id == source_ref.block_id
-                and span.canonical_path == source_ref.canonical_path
-                and span.char_from
-                <= source_ref.char_from
-                < source_ref.char_to
-                <= span.char_to
-                and crop_from
-                <= span.parent_char_from
-                - parent.ast_locator.parent_char_from
-                + source_ref.char_from
-                - span.char_from
-                < span.parent_char_from
-                - parent.ast_locator.parent_char_from
-                + source_ref.char_to
-                - span.char_from
-                <= crop_to
-                for span in parent.ast_locator.spans
-            ):
+            bounds = parent_support_range(
+                parent.ast_locator, parent.content, source_ref, text
+            )
+            if bounds is None or not crop_from <= bounds[0] < bounds[1] <= crop_to:
                 raise ContextSourceViolation(
                     "parent does not contain exact supporting source"
                 )

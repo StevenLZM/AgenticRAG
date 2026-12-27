@@ -22,6 +22,11 @@ from agentic_rag.runtime.ids import new_id
 from agentic_rag.runtime.models import RuntimeConfigSnapshot
 
 
+def uses_supervisor_tools(data: dict[str, Any]) -> bool:
+    """The persisted execution version determines how a Run is resumed."""
+    return data.get("snapshot", {}).get("orchestration_version") == "supervisor-v2"
+
+
 class StaleClaim(RuntimeError):
     """A cancelled, expired, replaced or completed execution cannot write."""
 
@@ -57,6 +62,7 @@ class CoordinationStore:
     async def initialize(
         self, *, run_id: str, user_id: str, question: str,
         snapshot: RuntimeConfigSnapshot, timeout_seconds: int = 300, absolute_deadline: datetime | None = None,
+        history: tuple[dict[str, Any], ...] = (),
     ) -> bool:
         if not run_id or not user_id or not question.strip() or not 1 <= timeout_seconds <= 300:
             raise ValueError("invalid server run context")
@@ -99,8 +105,15 @@ class CoordinationStore:
                     )},
                     "answer": None,
                 }
+                tool_mode = snapshot.orchestration_version == "supervisor-v2"
+                if tool_mode:
+                    from agentic_rag.orchestration.lookup_constraints import needs_analysis, resolve_followup
+                    resolved = resolve_followup(question, history)
+                    data.update(resolved_question=resolved, phase="deciding", decision_count=1, history=list(history),
+                                tool_calls=[], todos=[], todo_revision=0,
+                                requires_analysis=needs_analysis(resolved))
                 if self.query_compiler is not None:
-                    business = await self.query_compiler.freeze(question, UserScope(user_id=user_id), task_intent_ref=run_id)
+                    business = await self.query_compiler.freeze(data.get("resolved_question", question), UserScope(user_id=user_id), task_intent_ref=run_id)
                     data["business_context"] = business.model_dump(mode="json")
                 if expired:
                     data["termination_reason"] = "deadline"
@@ -108,7 +121,10 @@ class CoordinationStore:
                     id=run_id, user_id=user_id, version=0, status="failed" if expired else "active", deadline=deadline,
                     data=data, created_at=current,
                 ))
-                if not expired:
+                if not expired and tool_mode:
+                    from agentic_rag.orchestration.coordinator import decision_hash
+                    await enqueue(db, run_id, "supervisor", "supervisor:1", {"input_hash": decision_hash(data)})
+                elif not expired:
                     await enqueue(db, run_id, "route", "route:1", {})
                 return True
         except IntegrityError:
@@ -200,7 +216,11 @@ class CoordinationStore:
             if run["data"]["tasks"][upstream].get("accepted_ref") != result_ref:
                 raise StaleClaim("dependency input was superseded")
         group_key = item["payload"].get("group_key")
-        if group_key is not None:
+        if item["stage"] == "fast_retrieval" and uses_supervisor_tools(run["data"]):
+            # The group snapshot is created only after candidate retrieval.
+            if not group_key or group_key != run["data"].get("active_fast"):
+                raise StaleClaim("fast lookup was superseded")
+        elif group_key is not None:
             group = run["data"]["groups"].get(group_key)
             if group is None or any(group[name] != item["payload"][name] for name in ("group_revision", "aggregation_version")):
                 raise StaleClaim("group version was superseded")
@@ -257,10 +277,20 @@ class CoordinationStore:
                 task["result_refs"].append(result_id)
                 task["context_ref"] = result_id
                 task["state"] = "waiting_group"
+            digest = content_hash(payload)
             await db.execute(insert(schema.results).values(
                 id=result_id, run_id=claim.run_id, work_id=claim.work_id, stage=claim.stage,
-                payload=payload, content_hash=content_hash(payload), created_at=await now(db),
+                payload=payload, content_hash=digest, created_at=await now(db),
             ))
+            if claim.stage in ("retrieval", "fast_retrieval", "analysis") and db.get_bind().dialect.name == "mysql":
+                # MySQL binary JSON can change the last digit of a score or
+                # calculation. Bind the exact value later readers will see
+                # before validating the result or publishing its reference.
+                row = schema.results.c.id == result_id
+                payload = (await db.execute(select(schema.results.c.payload).where(row))).scalar_one()
+                stored_digest = content_hash(payload)
+                if stored_digest != digest:
+                    await db.execute(update(schema.results).where(row).values(content_hash=stored_digest))
             if claim.stage in ("prepare", "grade"):
                 from agentic_rag.orchestration.assessment import complete_evidence_stage
                 await complete_evidence_stage(db, run, item, result_id, payload)
@@ -373,7 +403,9 @@ class CoordinationStore:
         async with self.session_factory.begin() as db:
             run, item = await self._verified(db, claim)
             await release(db, claim.work_id, claim.lease_token)
-            if retryable and item["attempt_count"] < 3 and claim.stage not in ("answer", "quality"):
+            # A review already used the gateway's bounded retries and repair.
+            bounded_review = uses_supervisor_tools(run["data"]) and claim.stage in ("grade", "analysis_grade")
+            if retryable and not bounded_review and item["attempt_count"] < 3 and claim.stage not in ("answer", "quality"):
                 generation = item["dispatch_generation"] + 1
                 await db.execute(update(schema.work_items).where(schema.work_items.c.id == claim.work_id).values(
                     status="retry_wait", owner=None, lease_until=None, error_code=code,

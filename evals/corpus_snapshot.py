@@ -32,9 +32,13 @@ def compare_live_snapshot(snapshot: CorpusSnapshot, live: dict, *, mode="strict"
     if mode not in {"strict", "robustness"}:
         raise ValueError("invalid snapshot mode")
     differences = []
+    # SQL scans and ES _doc scrolls have no stable physical order. Bind the
+    # same ordered records we validate, including any drift in robustness mode.
+    ordered = {"scope": live["scope"]}
     for key, id_key in (("documents", "document_version_id"), ("parents", "id"), ("children", "child_id")):
         frozen = sorted(getattr(snapshot, key), key=lambda r: r[id_key])
         actual = sorted(live[key], key=lambda r: r[id_key])
+        ordered[key] = actual
         if canonical_hash(frozen) != canonical_hash(actual):
             differences.append(key)
     if snapshot.scope != live["scope"]:
@@ -43,7 +47,7 @@ def compare_live_snapshot(snapshot: CorpusSnapshot, live: dict, *, mode="strict"
         raise ValueError("corpus drift: " + ", ".join(differences))
     return {"status": "drift" if differences else "matched", "differences": differences,
             "missing_child_ids": sorted({c["child_id"] for c in snapshot.children} - {c["child_id"] for c in live["children"]}),
-            "live_fingerprint": canonical_hash({k: live[k] for k in ("scope", "documents", "parents", "children")})}
+            "live_fingerprint": canonical_hash(ordered)}
 
 
 def verify_originals(snapshot, cases):

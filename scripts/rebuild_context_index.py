@@ -48,7 +48,7 @@ def parser():
 
 def load_plan(args):
     from agentic_rag.config import Settings
-    from agentic_rag.runtime.query_composition import build_query_snapshot
+    from agentic_rag.runtime.shared_composition import build_query_snapshot
     from agentic_rag.runtime.context_composition import validate_context_configuration
 
     current = Settings(**json.loads(args.config.read_text()))

@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
 
 from agentic_rag.query.evidence_builder import PackedEvidence
 from agentic_rag.retrieval.models import RankedCandidates
@@ -160,6 +160,16 @@ class CandidateResult(Contract):
     context: dict[str, Any] = Field(default_factory=dict)
 
 
+class ParentObservation(Contract):
+    """One retrieval call at the external join, keyed to its immutable result."""
+
+    candidate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    batch_index: int = Field(ge=0)
+    target_ids: tuple[str, ...]
+    selected_parent_ids: tuple[str, ...]
+    hydrated_parent_ids: tuple[str, ...]
+
+
 class PreparedBundle(Contract):
     packed: PackedEvidence
     input_hash: str
@@ -167,6 +177,18 @@ class PreparedBundle(Contract):
     source_map: dict[str, tuple[str, ...]]
     candidate_map: dict[str, tuple[str, ...]]
     uncovered_criteria: tuple[str, ...] = ()
+    parent_observations: tuple[ParentObservation, ...] = ()
+    policy_support: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        payload = handler(self)
+        if not self.parent_observations:
+            # Previously frozen bundles and ordinary runs retain their hashes.
+            payload.pop("parent_observations", None)
+        if not self.policy_support:
+            payload.pop("policy_support", None)
+        return payload
 
     @property
     def bundle_hash(self) -> str:

@@ -697,3 +697,23 @@ async def test_generation_operational_failure_refuses_but_cancellation_propagate
     cancelled = AnswerGenerator(FakeGateway([asyncio.CancelledError()]))
     with pytest.raises(asyncio.CancelledError):
         await cancelled.generate("question", packed_evidence(), SNAPSHOT)
+
+
+@pytest.mark.parametrize(("deepseek", "thinking"), [(True, "disabled"), (False, None)])
+async def test_deepseek_scoped_qa_uses_bounded_direct_responses(deepseek, thinking):
+    from agentic_rag.query.audit import EvidenceGrader, FaithfulnessAuditor
+    from agentic_rag.query.generation import AnswerGenerator
+
+    snap = SNAPSHOT.model_copy(update={
+        "main_model_id": "deepseek-v4-pro", "light_model_id": "deepseek-v4-flash",
+    }) if deepseek else SNAPSHOT
+    packed = packed_evidence()
+    gateway = FakeGateway([
+        {"decision": "sufficient", "gaps": []},
+        {"segments": [{"kind": "content", "text": "Three years.", "evidence_ids": ["evidence-1"]}]},
+        {"passed": True, "unsupported_claim_ids": [], "reasons": []},
+    ])
+    await EvidenceGrader(gateway).grade("Term?", packed, scope=SCOPE, snapshot=snap)
+    draft = await AnswerGenerator(gateway).generate("Term?", packed, snap)
+    await FaithfulnessAuditor(gateway).audit("Term?", draft, packed, scope=SCOPE, snapshot=snap)
+    assert [call.thinking for call in gateway.calls] == [thinking] * 3

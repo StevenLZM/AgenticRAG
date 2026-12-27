@@ -110,7 +110,7 @@ async def seed(manifest: Path, *, supplement: bool = False) -> list[dict[str, st
     from agentic_rag.persistence.lifecycle import SqlAlchemyPublicationRepository
     from agentic_rag.persistence.artifacts import LocalArtifactStore
     from agentic_rag.runtime.ids import new_id
-    from agentic_rag.runtime.query_composition import _OpenAIEmbedding
+    from agentic_rag.runtime.shared_composition import _OpenAIEmbedding
 
     settings = settings_for(manifest)
     if settings.qwen_api_key is None:

@@ -267,7 +267,7 @@ def _require_local_services(tmp_path: Path) -> Settings:
     if parsed_es.hostname not in {"localhost", "127.0.0.1", "::1"}:
         pytest.fail("configured real Query E2E requires a local Elasticsearch URL")
     try:
-        base = Settings()  # type: ignore[call-arg]
+        base = Settings(supervisor_enabled=False)  # type: ignore[call-arg]
     except Exception as error:
         pytest.fail(f"configured real Query E2E services require valid .env.local: {error}")
     return base.model_copy(
@@ -315,6 +315,7 @@ def _require_real_provider_services(tmp_path: Path) -> Settings:
         pytest.fail("configured real Query provider E2E requires a local Elasticsearch URL")
     try:
         base = Settings(  # type: ignore[call-arg]
+            supervisor_enabled=False,
             mysql_dsn=mysql_dsn,
             redis_url=redis_url,
             elasticsearch_url=elasticsearch_url,

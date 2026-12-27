@@ -66,6 +66,7 @@ class AnswerGenerator:
         call = ModelCall(
             model_role="main",
             snapshot=snapshot,
+            thinking="disabled" if snapshot.main_model_id.startswith("deepseek-") else None,
             messages=(
                 {"role": "system", "content": load_prompt("generator_v1").content},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},

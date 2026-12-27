@@ -28,5 +28,28 @@ const task = api.watchRun({runId:"r", onRun:run=>{updates.push(run);if(run.answe
   assert.equal(updates.at(-1).answer.text,"first second");
   assert.match(answerPresentation(updates.at(-1)).text,/核验未通过/);
   assert(!updates.some(r=>r.answer?.text?.includes("duplicate")));
+
+  const v3 = {...base, answer_protocol_version:"answer-v3"};
+  const chat = {...v3, status:"completed", answer:{...answer, protocol_version:"answer-v3", seq:3, text:"你好", stream_status:"completed", mode:"chat", faithfulness:"not_applicable"}};
+  const messages = [];
+  const apiV3 = createChatApi({fetchImpl:async(url, options)=>{
+    if (!url.endsWith("events")) return new Response(JSON.stringify(v3));
+    assert.equal(options.headers["Last-Event-ID"], "1:0");
+    return new Response(new ReadableStream({start(c){
+      c.enqueue(frame(1,"answer.delta",{text:"你好",mode:"chat"}));
+      c.enqueue(frame(1,"answer.delta",{text:"重复",mode:"chat"}));
+      c.enqueue(frame(2,"answer.text_completed",{faithfulness:"not_applicable"}));
+      c.enqueue(frame(3,"answer.completed",{run:chat}));
+      c.close();
+    }}));
+  }});
+  await apiV3.watchRun({runId:"r",onRun:run=>{if(run.answer)messages.push(run);}});
+  assert.deepEqual(messages.map(r=>[r.answer.protocol_version,r.answer.text]),[["answer-v3","你好"],["answer-v3","你好"]]);
+  for (const message of messages) assert.deepEqual(answerPresentation(message),{text:"你好",hasSources:false});
+  const display = fields => answerPresentation({...chat,answer:{...chat.answer,...fields}});
+  assert.equal(display({mode:"clarification"}).text,"你好");
+  assert.match(display({mode:"user_input"}).text,/依据用户输入/);
+  assert.match(display({mode:"user_input",stream_status:"interrupted"}).text,/已中断/);
+  assert.deepEqual(display({mode:"full",faithfulness:"passed",evidence_ids:["e1"]}),{text:"你好\n\n答案核验通过",hasSources:true});
   console.log("supervisor streaming browser contracts passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});

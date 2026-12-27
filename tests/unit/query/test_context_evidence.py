@@ -1825,3 +1825,19 @@ async def test_mixed_legacy_and_contextual_sources_survive_reducer_and_public_re
     old_view = await reader.get(SCOPE, "session", "run")
     assert old_view.status == "available" and old_view.omitted_source_count == 0
     assert tuple(s.evidence_id for s in old_view.items) == tuple(legacy.manifest)
+
+
+async def test_identical_words_in_another_block_do_not_replace_cropped_support(tmp_path):
+    company = "本制度适用于星河公司。"
+    population = "本章仅适用于普通员工，不含外包人员。"
+    hydrator, _, hit, parent = await built(
+        tmp_path,
+        preserve_parent=True,
+        texts=(company, population, "背景。" * 300, company + population, "上海差旅标准500一晚。"),
+    )
+    full = await pack(hydrator, hit, parent)
+    assert len(full.items) == 1 and len(full.items[0].support_source_refs) == 2
+    # Only the final two blocks survive this crop. Their repeated words do not
+    # contain the verified coordinates from the two source declarations.
+    small = await pack(hydrator, hit, parent, budget=400)
+    assert not small.items and small.scope_evidence_missing

@@ -11,6 +11,31 @@ from agentic_rag.orchestration.store_sql import enqueue
 from agentic_rag.query.evidence_builder import EvidenceItem, merge_evidence_items, support_links as packed_support_links, expand_support_ids
 
 
+def non_document_input(data: dict[str, Any], mode: str, clarification: str = "") -> dict[str, Any]:
+    """Never transfer document data, prior turns or a tool's free-form text into an ungraded answer."""
+    if data["snapshot"].get("answer_protocol_version") != "answer-v3":
+        raise ValueError("non-document responses require answer-v3")
+    if mode not in ("chat", "user_input", "clarification"):
+        raise ValueError("unsupported non-document response")
+    if mode != "clarification" and (data["tasks"] or data["groups"] or data["accepted"] or data.get("requires_analysis")):
+        raise ValueError("cannot replace factual work with a non-document answer")
+    return {"question": data["question"], "mode": mode, "clarification": clarification,
+            "evidence": [], "analyses": [], "assessments": [], "limitations": [],
+            "support_links": {}, "evidence_requirements": []}
+
+
+async def cancel_outstanding(db: AsyncSession, run_id: str) -> None:
+    await db.execute(update(schema.work_items).where(
+        schema.work_items.c.run_id == run_id, schema.work_items.c.status.in_(("queued", "running", "retry_wait")),
+    ).values(status="cancelled", lease_until=None))
+
+
+def _superseded_fast(data: dict[str, Any], key: str) -> bool:
+    return (data["snapshot"].get("answer_protocol_version") == "answer-v3"
+            and (key != data.get("active_fast") or bool(data["tasks"]))
+            and data["groups"][key].get("origin") == "fast_pipeline")
+
+
 def bound_inputs(evidence: list[dict[str, Any]], analyses: list[dict[str, Any]], assessments: list[dict[str, Any]],
                  groups: dict[str, list[str]], *, budget: int, mode: str, support_links=None):
     """Keep complete supporting units; never trim a quote under an old grade."""
@@ -52,11 +77,48 @@ async def freeze_answer(db: AsyncSession, run: dict[str, Any], *, mode: str = "f
     data = run["data"]
     if data.get("answer") is not None:
         return
+    if mode not in ("full", "partial", "user_input"):
+        raise ValueError("unsupported answer mode")
+    if clarification and (mode == "user_input" or data["snapshot"].get("answer_protocol_version") == "answer-v3"):
+        raise ValueError("publish answer-v3 clarifications directly")
+    if mode == "user_input":
+        frozen_input = non_document_input(data, mode)
+    else:
+        frozen_input = await _grounded_input(db, data, mode, clarification)
+        from agentic_rag.orchestration.authorization import authorize_sources
+        from agentic_rag.orchestration.streaming import missing_verified_calculation
+        await authorize_sources(db, run, frozen_input["evidence"], context_sources=context_sources)
+        if missing_verified_calculation(data, frozen_input):
+            if mode == "full":
+                raise ValueError("full answer requires a verified calculation")
+            # Keep the accepted results and limitations for diagnostics. Never
+            # give the answer model raw operands to compute a missing result.
+            frozen_input.update(evidence=[], analyses=[], support_links={}, evidence_requirements=[])
+            frozen_input.pop("required_citation_groups", None)
+    data["answer"] = {"input": frozen_input, "input_hash": content_hash(frozen_input), "epoch": 1,
+                      "seq": 0, "text": "", "status": "frozen", "faithfulness": "pending"}
+    data["phase"] = "answering"
+    await cancel_outstanding(db, run["id"])
+    if (mode == "partial" and data["snapshot"].get("answer_protocol_version") == "answer-v3"
+            and not frozen_input["evidence"] and not frozen_input["analyses"]):
+        from agentic_rag.orchestration.streaming import publish_insufficient
+        await publish_insufficient(db, run)
+        return
+    await enqueue(db, run["id"], "answer", "answer:1", {"epoch": 1, "input_hash": data["answer"]["input_hash"]})
+
+
+async def _grounded_input(db: AsyncSession, data: dict[str, Any], mode: str, clarification: str) -> dict[str, Any]:
     if mode == "full":
+        if data["snapshot"].get("answer_protocol_version") == "answer-v3" and data["route"] == "fast":
+            active = data.get("active_fast")
+            if (data["groups"].get(active, {}).get("origin") != "fast_pipeline"
+                    or data["accepted"].get(active, {}).get("acceptance") != "accepted"):
+                raise ValueError("full answer requires the current accepted fast group")
         has_analysis = any(t["spec"]["agent_type"] == "analysis" and t["acceptance"] == "accepted" for t in data["tasks"].values())
         if (not data["accepted"] and not has_analysis) or any(t["spec"]["required_for_answer"] and t["acceptance"] != "accepted" for t in data["tasks"].values()):
             raise ValueError("full answer requires all required accepted tasks")
-        if any(g.get("acceptance") != "accepted" for g in data["groups"].values() if g.get("origin") != "fast_pipeline" or data["route"] == "fast"):
+        if any(g.get("acceptance") != "accepted" for key, g in data["groups"].items()
+               if g.get("origin") != "fast_pipeline" or (data["route"] == "fast" and not _superseded_fast(data, key))):
             raise ValueError("full answer cannot hide partial evidence collection")
         if data.get("requires_analysis") and not any(t["spec"]["agent_type"] == "analysis" and t["acceptance"] == "accepted" for t in data["tasks"].values()):
             raise ValueError("analytical query requires accepted analysis")
@@ -65,14 +127,28 @@ async def freeze_answer(db: AsyncSession, run: dict[str, Any], *, mode: str = "f
     assessments: list[dict[str, Any]] = []
     limitations: list[dict[str, Any]] = []
     group_evidence: dict[str, list[str]] = {}
-    links, requirements = {}, {}
+    citation_groups: list[list[str]] = []
+    links: dict[str, tuple[str, ...]] = {}
+    requirements = {}
     for key, accepted in data["accepted"].items():
+        if _superseded_fast(data, key):
+            continue
         grade_raw = (await db.execute(select(schema.results.c.payload).where(schema.results.c.id == accepted["grade_ref"]))).scalar_one()
         grade = GradeResult.model_validate(grade_raw)
         bundle_raw = (await db.execute(select(schema.results.c.payload).where(schema.results.c.id == accepted["bundle_ref"]))).scalar_one()
         bundle = PreparedBundle.model_validate(bundle_raw)
         allowed = {ref for c in grade.coverage if c.status == "supported" for ref in c.evidence_refs}
-        for body_id, dependencies in packed_support_links(bundle.packed).items():
+        if (mode == "full" and data["snapshot"].get("answer_protocol_version") == "answer-v3"
+                and accepted["acceptance"] == "accepted"):
+            required = {c.id for c in bundle.criteria if c.required}
+            for coverage in grade.coverage:
+                if coverage.criterion_id in required and coverage.status == "supported":
+                    # A scope citation alone cannot substantiate a clause.
+                    scopes = {dep for ref in coverage.evidence_refs for dep in bundle.policy_support.get(ref, ())}
+                    refs = sorted(set(coverage.evidence_refs) - scopes)
+                    if refs and refs not in citation_groups:
+                        citation_groups.append(refs)
+        for body_id, dependencies in (*packed_support_links(bundle.packed).items(), *bundle.policy_support.items()):
             if body_id in allowed:
                 links[body_id] = tuple(dict.fromkeys((*links.get(body_id, ()), *dependencies)))
         allowed = expand_support_ids(allowed, links)
@@ -105,6 +181,12 @@ async def freeze_answer(db: AsyncSession, run: dict[str, Any], *, mode: str = "f
         limitations.extend({"missing_task": k} for k in frozen["missing_members"])
     for key, task in data["tasks"].items():
         if task["spec"]["agent_type"] == "analysis" and task["acceptance"] == "accepted":
+            current = {d["task_key"]: data["tasks"][d["task_key"]].get("accepted_ref") for d in task["spec"]["dependencies"]}
+            if current != task.get("dependency_results", {}) or not all(current.values()):
+                if mode == "full":
+                    raise ValueError("analysis is based on superseded dependencies")
+                limitations.append({"missing_analysis": key, "reason": "superseded_dependencies"})
+                continue
             raw = (await db.execute(select(schema.results.c.payload).where(schema.results.c.id == task["analysis_result_ref"]))).scalar_one()
             report = {k: v for k, v in raw.items() if k in ("status", "findings", "calculations", "gaps")}
             analyses.append({"task_key": key, "result_ref": task["analysis_result_ref"], "assessment_ref": task["accepted_ref"], "result": report})
@@ -115,17 +197,22 @@ async def freeze_answer(db: AsyncSession, run: dict[str, Any], *, mode: str = "f
         # never backfill or reset a persisted run's execution boundaries.
         budget=data.get("answer_input_char_limit", data["snapshot"]["max_evidence_tokens"]), mode=mode, support_links=links)
     limitations.extend(omissions)
-    frozen_input = {"question": data["question"], "mode": "clarification" if clarification else mode,
+    if data["snapshot"].get("answer_protocol_version") == "answer-v3":
+        for report in analyses:
+            result = report["result"]
+            if not any(c["id"] == "policy-difference" and c["operation"] == "difference"
+                       for c in result["calculations"]):
+                continue
+            # The executor binds each amount and its applicability paragraph.
+            # A single citation to either one cannot substantiate the pair.
+            for finding in result["findings"]:
+                if finding["kind"] == "calculation" and "policy-difference" in finding["calculation_refs"]:
+                    for ref in finding["evidence_refs"]:
+                        if ref != "query" and [ref] not in citation_groups:
+                            citation_groups.append([ref])
+    return {"question": data.get("resolved_question", data["question"]), "mode": "clarification" if clarification else mode,
+                    **({"required_citation_groups": citation_groups} if citation_groups else {}),
                     "clarification": clarification, "evidence": selected, "analyses": analyses,
                     "assessments": assessments, "limitations": limitations,
                     "support_links": {key: value for key, value in links.items() if key in {e["evidence_id"] for e in selected}},
                     "evidence_requirements": [r for r in requirements.values() if r["child_id"] in {cid for e in selected for cid in e.get("source_child_ids", ())}]}
-    from agentic_rag.orchestration.authorization import authorize_sources
-    await authorize_sources(db, run, frozen_input["evidence"], context_sources=context_sources)
-    data["answer"] = {"input": frozen_input, "input_hash": content_hash(frozen_input), "epoch": 1,
-                      "seq": 0, "text": "", "status": "frozen", "faithfulness": "pending"}
-    data["phase"] = "answering"
-    await db.execute(update(schema.work_items).where(
-        schema.work_items.c.run_id == run["id"], schema.work_items.c.status.in_(("queued", "running", "retry_wait")),
-    ).values(status="cancelled", lease_until=None))
-    await enqueue(db, run["id"], "answer", "answer:1", {"epoch": 1, "input_hash": data["answer"]["input_hash"]})

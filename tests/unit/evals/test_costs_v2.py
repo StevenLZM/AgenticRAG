@@ -24,3 +24,27 @@ def test_incomplete_request_events_do_not_claim_complete_cost():
     assert provider_requests([start])["status"] == "incomplete"
     missing_attempt = {"event_type": "LLM_COMPLETED", "attributes": {"attempts": 2}}
     assert provider_requests([start, finished, missing_attempt])["status"] == "incomplete"
+
+
+def test_stage_usage_distinguishes_review_operations_attempts_and_incomplete_charges():
+    from evals.costs_v2 import stage_usage
+
+    timeline = []
+    for stage, attempts in (("grade", 1), ("quality", 2), ("analysis_grade", 1)):
+        for i in range(attempts):
+            attrs = dict(provider_request_id=f"{stage}-{i}", operation="llm", requested_model="m")
+            timeline.append(dict(node_name=stage, event_type="PROVIDER_REQUEST_STARTED", attributes=attrs))
+            if stage != "analysis_grade":
+                timeline.append(dict(node_name=stage, event_type="PROVIDER_REQUEST_COMPLETED",
+                                     attributes=dict(attrs, input_tokens=10, output_tokens=2, cached_input_tokens=0)))
+        timeline.append(dict(node_name=stage, event_type="LLM_COMPLETED", attributes={"attempts": attempts}))
+    stages = stage_usage(timeline, pricing())
+    assert set(stages) == {"grade", "quality", "analysis_grade"}
+    assert stages["quality"]["model_operations"] == stages["grade"]["model_operations"] == 1
+    assert stages["quality"]["observed_requests"] == 2
+    assert stages["quality"]["models"] == ["m"]
+    assert stages["quality"]["input_tokens"] == 20 and stages["quality"]["output_tokens"] == 4
+    assert stages["quality"]["cost"] == pytest.approx(52 / 1e6)
+    assert stages["analysis_grade"]["cost"] is None and stages["analysis_grade"]["input_tokens"] is None
+    assert stage_usage(timeline, None)["grade"]["cost"] is None
+    assert not stage_usage([], pricing())

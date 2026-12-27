@@ -9,8 +9,8 @@ import random
 import re
 
 from evals.answer_judge import answer_requests
-
 from evals.report import atomic_write_text
+from evals.runtime_scoring import should_judge
 
 ANSWER_METRICS = ("task_success", "answer_correctness", "factual_correctness_precision", "factual_correctness_recall",
     "grounded_factual_precision", "grounded_factual_recall", "grounded_factual_f1",
@@ -75,20 +75,65 @@ def _cluster_ci(cases, rows, seed=20260930):
             "clusters": len(means), "method": "company_macro_bootstrap_95pct_conservative", "seed": seed}
 
 
-def build_formal_summary(cases, rows, failures, binding):
+def _latency(rows, field, total):
+    values = sorted(r[field] for r in rows if r.get(field) is not None)
+    return {"evaluated": len(values), "total": total,
+            "status": "observed" if values else "unknown_not_durably_observed",
+            "p50": values[math.ceil(len(values) * .50) - 1] if values else None,
+            "p95": values[math.ceil(len(values) * .95) - 1] if values else None}
+
+
+def _provider_usage(rows, total):
+    # QueryGraph and Supervisor may have different numbers of actual provider
+    # attempts per operation. Never infer request usage from operation counts.
+    subtotal = {"input_tokens": 0, "output_tokens": 0, "requests": 0}
+    observed = 0
+    for row in rows:
+        provider = row.get("provider_requests") or {}
+        requests = provider.get("requests")
+        if provider.get("status") != "available" or not requests:
+            continue
+        for key in ("input_tokens", "output_tokens"):
+            subtotal[key] += sum(request[key] for request in requests)
+        subtotal["requests"] += len(requests)
+        observed += 1
+    return {"known_subtotal": subtotal, "value": subtotal if observed == total else None,
+            "evaluated": observed, "total": total, "missing_rate": (total - observed) / total if total else None}
+
+
+def build_formal_summary(cases, rows, failures, binding, *, new_submission_ids=None):
     ids = {c.case_id for c in cases}
-    if len({r["case_id"] for r in rows}) != len(rows) or any(r["case_id"] not in ids for r in rows):
+    by_id = {r["case_id"]: r for r in rows}
+    if len(by_id) != len(rows) or not by_id.keys() <= ids:
         raise ValueError("duplicate/foreign report result")
     keys = set(ANSWER_METRICS) | {name for row in rows for name in _values(row)}
     metrics = _average(rows, keys, len(cases))
-    scored_ids = {r["case_id"] for r in rows}
-    failed = {k: v for k, v in failures.items() if k not in scored_ids and v.get("status") != "pending"}
-    result = {"schema_version": 2, "requested_cases": len(cases), "observed_cases": len(rows),
-        "failed_cases": len(failed), "pending_cases": len(ids - scored_ids - failed.keys()),
+    # A persisted run may fail collection. A verified trace may separately
+    # fail scoring. Neither failure should erase earlier completed stages.
+    unscored = {k: v for k, v in failures.items() if k in ids and k not in by_id}
+    observed = len(rows) + sum(f.get("trace_observed") is True for f in unscored.values())
+    submitted = by_id.keys() | {k for k, f in unscored.items() if f.get("run_id")}
+    evaluated = metrics["task_success"]["evaluated"]
+    passed = sum(r.get("task_success", {}).get("value") == 1 for r in rows)
+    failed = {k: v for k, v in unscored.items() if v.get("status") != "pending"}
+    result = {"schema_version": 2, "requested_cases": len(cases), "submitted_cases": len(submitted),
+        "new_submissions": len(submitted & new_submission_ids) if new_submission_ids is not None else None,
+        "reused_runs": len(submitted - new_submission_ids) if new_submission_ids is not None else None,
+        "observed_cases": observed, "evaluated_cases": evaluated, "unknown_cases": len(cases) - evaluated,
+        "observed_unknown_cases": observed - evaluated, "confirmed_successes": passed,
+        "uncertain_submissions": sum(f.get("query_status") == "submitting" and not f.get("run_id") for f in unscored.values()),
+        "failed_cases": len(failed), "pending_cases": len(ids - by_id.keys() - failed.keys()),
         "failure_reasons": dict(Counter(f.get("reason", "unknown") for f in failed.values())),
         "outcomes": dict(Counter(r["outcome"] for r in rows)), "metrics": metrics,
-        "conservative_task_success_rate": sum(r.get("task_success", {}).get("value") == 1 for r in rows) / len(cases),
-        "scoring_complete": len(rows) == len(cases) and all(scoring_complete(c, next(r for r in rows if r["case_id"] == c.case_id)) for c in cases),
+        "run_statuses": dict(Counter(r.get("run_status") or "unknown" for r in rows)),
+        "terminal_statuses": dict(Counter(r.get("terminal_status") or "unknown" for r in rows)),
+        "answer_origins": dict(Counter(r.get("answer_origin") or "unknown" for r in rows)),
+        "quality_statuses": dict(Counter(r.get("quality_status") or "unknown" for r in rows)),
+        "answer_modes": dict(Counter(r.get("answer_mode") or "unknown" for r in rows)),
+        "failure_stages": dict(Counter(r["failure_stage"] for r in rows if r.get("failure_stage"))
+                               + Counter(f.get("failure_stage") or "unknown" for f in failed.values())),
+        "conservative_task_success_rate": passed / len(cases),
+        "scoring_complete": len(rows) == len(cases) and all(scoring_complete(c, by_id[c.case_id]) for c in cases),
         "experiment": binding, "production_release_accepted": False,
         "eligible_for_tuning": False,
         "failure_classes": dict(Counter(r["failure_class"] for r in rows if r.get("failure_class"))),
@@ -96,31 +141,27 @@ def build_formal_summary(cases, rows, failures, binding):
         "company_cluster_ci": _cluster_ci(cases, rows),
         "grading_policy": "unknown_is_null; failures_remain_in_total; conservative_success_counts_unknown_as_not_confirmed"}
     groups = {}
-    for dimension in ("category", "company", "format", "route"):
+    for dimension in ("category", "company", "format", "route", "execution_version"):
         selected = defaultdict(list)
-        by_id = {r["case_id"]: r for r in rows}
         for case in cases:
             key = (case.category if dimension == "category" else _company(case) if dimension == "company"
                    else "+".join(sorted({Path(s.filename).suffix.lower().lstrip(".") for s in case.source_documents}))
-                   if dimension == "format" else by_id.get(case.case_id, {}).get("route") or "unobserved")
+                   if dimension == "format" else by_id.get(case.case_id, {}).get(dimension) or binding.get(dimension) or "unobserved")
             selected[key].append(case.case_id)
-        groups[dimension] = {key: _average([r for r in rows if r["case_id"] in set(members)], ANSWER_METRICS, len(members))
+        groups[dimension] = {key: _average([by_id[k] for k in members if k in by_id], ANSWER_METRICS, len(members))
                              for key, members in sorted(selected.items())}
     result["groups"] = groups
     result["category_macro"] = {name: sum(v) / len(v) if (v := [g[name]["value"] for g in groups["category"].values()
                                                              if g[name]["value"] is not None]) else None for name in ANSWER_METRICS}
     result["category_macro_coverage"] = {name: {"evaluated_categories": sum(g[name]["value"] is not None for g in groups["category"].values()),
                                                "total_categories": len(groups["category"])} for name in ANSWER_METRICS}
-    by_id = {r["case_id"]: r for r in rows}
     categories = defaultdict(list)
     for case in cases:
         categories[case.category].append(float(by_id.get(case.case_id, {}).get("task_success", {}).get("value") == 1))
     result["conservative_category_task_success"] = sum(sum(v) / len(v) for v in categories.values()) / len(categories)
-    durations = sorted(r["total_seconds"] for r in rows if r.get("total_seconds") is not None)
-    result["latency_seconds"] = {"evaluated": len(durations), "total": len(cases),
-        "p50": durations[max(0, math.ceil(len(durations) * .5) - 1)] if durations else None,
-        "p95": durations[max(0, math.ceil(len(durations) * .95) - 1)] if durations else None}
-    result["ttft_seconds"] = {"value": None, "status": "unknown_not_durably_observed"}
+    result["latency_seconds"] = _latency(rows, "total_seconds", len(cases))
+    result["ttft_seconds"] = _latency(rows, "ttft_seconds", len(cases))
+    result["provider_usage"] = _provider_usage(rows, len(cases))
     query_costs = [r.get("query_cost", {}) for r in rows]
     known_costs = [c["value"] for c in query_costs if c.get("value") is not None]
     result["cost"] = {"value": sum(known_costs) if len(known_costs) == len(cases) else None,
@@ -128,6 +169,9 @@ def build_formal_summary(cases, rows, failures, binding):
         "total": len(cases), "currency": next((c.get("currency") for c in query_costs if c.get("currency")), None),
         "basis": "fixed_tariff_estimate_from_provider_usage", "scope": "query_provider_api_only",
         "status": "available" if len(known_costs) == len(cases) else "unknown_or_incomplete"}
+    result["cost"]["per_confirmed_success"] = (
+        result["cost"]["value"] / passed if passed and result["cost"]["value"] is not None else None
+    )
     stage_counts = defaultdict(Counter)
     for row in rows:
         for stage, counts in row.get("retrieval", {}).get("stage_counts", {}).items():
@@ -135,7 +179,8 @@ def build_formal_summary(cases, rows, failures, binding):
     result["retrieval_stage_execution"] = {stage: {**counts, "total_calls": sum(counts.values())} for stage, counts in stage_counts.items()}
     result["agent_diagnostics"] = {name: {"value": sum(values) / len(values) if (values := [r.get("agent_metrics", {}).get(name)
         for r in rows if r.get("agent_metrics", {}).get(name) is not None]) else None, "evaluated": len(values), "total": len(cases)}
-        for name in ("research_rounds", "retrieval_calls", "action_count", "dependency_violations", "repeated_retrieval_rate", "subagent_chunk_overlap", "budget_exhausted")}
+        for name in ("research_rounds", "retrieval_calls", "supervisor_decisions", "model_operations", "tool_call_count",
+                     "action_count", "dependency_violations", "repeated_retrieval_rate", "subagent_chunk_overlap", "budget_exhausted")}
     result["scoring_failures"] = {r["case_id"]: {name: value for name, value in r.get("ragas", {}).get("metrics", {}).items()
         if value.get("status") != "available"} for r in rows if any(v.get("status") != "available" for v in r.get("ragas", {}).get("metrics", {}).values())}
     for row in rows:
@@ -152,7 +197,7 @@ def scoring_complete(case, row):
     value = row.get("task_success", {}).get("value")
     if value not in (0, 1):
         return False
-    if not row.get("answer") or row["outcome"] not in {"completed", "cannot_answer"}:
+    if not should_judge(row):
         # Runtime failures are evaluated as task failures, never as a positive
         # empty-metrics success. Their inapplicable LLM metrics remain null.
         return value == 0
@@ -176,24 +221,34 @@ def scoring_complete(case, row):
     return True
 
 
-def write_formal_report(output, cases, rows, failures, binding, preflight, *, verified=False, pricing=None):
-    summary = build_formal_summary(cases, rows, failures, binding)
+def write_formal_report(output, cases, rows, failures, binding, preflight, *, verified=False, pricing=None,
+                        new_submission_ids=None):
+    summary = build_formal_summary(cases, rows, failures, binding, new_submission_ids=new_submission_ids)
     from evals.costs_v2 import price_requests
     from evals.judge_requests import reconcile_judge_requests
     requests = reconcile_judge_requests(output, binding.get("fingerprint"))
     summary["judge_cost"] = price_requests(requests, pricing)
-    if not requests and not any(r.get("answer") and r["outcome"] in {"completed", "cannot_answer"} for r in rows):
+    if not requests and not any(should_judge(row) for row in rows):
         summary["judge_cost"].update(value=0.0, status="available")
     summary["evaluation_cost"] = {"value": summary["cost"]["value"] + summary["judge_cost"]["value"]
         if summary["cost"]["value"] is not None and summary["judge_cost"]["value"] is not None else None,
         "currency": pricing.currency if pricing else None, "basis": "fixed_tariff_estimate_not_invoice"}
     summary.update(snapshot_verified=verified, preflight=preflight,
-                   real_query_count=len(rows) if verified else 0)
+                   real_query_count_basis="snapshot_verified_traces_including_reused_runs",
+                   real_query_count=summary["observed_cases"] if verified else 0)
     atomic_write_text(output / "report.json", json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     atomic_write_text(output / "results.jsonl", "".join(json.dumps(r, ensure_ascii=False, allow_nan=False) + "\n" for r in rows))
     lines = ["# 正式 Agentic RAG 真实评测 v2", "",
         "状态：" + ("快照核验通过" if verified else "运行中 / 尚未完成末尾快照核验"), "",
-        f"请求 {len(cases)} 题；已观察 {len(rows)}；失败 {summary['failed_cases']}；待执行 {summary['pending_cases']}。",
+        f"计划 {len(cases)} 题，确认已提交 {summary['submitted_cases']}，已采集轨迹 {summary['observed_cases']}，"
+        f"整题有判定 {summary['evaluated_cases']}，其中通过 {summary['confirmed_successes']}。",
+        (f"本次新提交 {summary['new_submissions']} 题，复用已有 Run {summary['reused_runs']} 题。"
+         if new_submission_ids is not None else "本次新提交与复用数量未知。"),
+        f"快照核验通过的真实查询共 {summary['real_query_count']} 题，含复用及重放的轨迹。",
+        f"全计划中有 {summary['unknown_cases']} 题暂无整题判定，其中 {summary['observed_unknown_cases']} 题已采集轨迹。"
+        f"流程失败 {summary['failed_cases']} 题，待执行 {summary['pending_cases']} 题，"
+        f"提交状态不明 {summary['uncertain_submissions']} 题。",
+        "完成输出、运行时质量审核与整题评分分别统计。质量审核失败时保留独立诊断，整题记为失败。",
         "真实正式Query API + 独立LLM/Ragas；不生成文档、不上传、不重建索引。", "",
         "grounded_factual 为原文绑定的项目自定义主事实指标；原Ragas指标仅作未校准诊断，不混称同一算法。",
         "裁判抽错记unknown，系统运行失败保留为任务失败；评分草案未人工审核，不可用于自动选参。", "",
@@ -212,7 +267,11 @@ def write_formal_report(output, cases, rows, failures, binding, preflight, *, ve
         if "." in name:
             lines.append(f"| {name} | {item['value']} | {item['evaluated']} / {item['total']} |")
     lines.extend(["", "## 可靠性与恢复", "", "```json", json.dumps({"outcomes": summary["outcomes"],
+        "failure_stages": summary["failure_stages"], "run_statuses": summary["run_statuses"],
+        "terminal_statuses": summary["terminal_statuses"], "answer_origins": summary["answer_origins"],
+        "quality_statuses": summary["quality_statuses"], "answer_modes": summary["answer_modes"],
         "failures": failures, "failure_classes": summary["failure_classes"], "scoring_failures": summary["scoring_failures"], "latency_seconds": summary["latency_seconds"],
+        "ttft_seconds": summary["ttft_seconds"], "provider_usage": summary["provider_usage"],
         "query_cost": summary["cost"], "judge_cost": summary["judge_cost"], "retrieval_stage_execution": summary["retrieval_stage_execution"]}, ensure_ascii=False, indent=2), "```", "",
         "费用按冻结单价与provider实测usage估算，查询与裁判分开；不代表账单，不含本地GPU/ES/MySQL成本。缺失usage或未报价模型保持unknown。",
         "完整分组/公司bootstrap见report.json。原文事实→各轮Child/Parent候选→实际裁剪上下文→最终回答，见本地cases/、traces/、judges/。",

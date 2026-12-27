@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Any
 from fastapi import Request, status
 from agentic_rag.api.errors import ApiException
+from agentic_rag.config import Settings
 from agentic_rag.domain.models import UserScope
 from agentic_rag.runtime.models import RuntimeConfigSnapshot
 
@@ -48,10 +49,13 @@ def runtime_snapshot(request: Request) -> RuntimeConfigSnapshot:
             pass
 
     settings = container.settings
-    # Settings are immutable input for a Run snapshot.  Prompt hashes are
-    # intentionally empty in the bootstrap fallback; a production deployment
-    # should inject the loaded, content-addressed prompt map on the container.
+    from agentic_rag.runtime.shared_composition import QueryCompositionError, build_query_snapshot
+
     try:
+        if isinstance(settings, Settings):
+            return build_query_snapshot(settings)
+        # Keep the original bootstrap contract for lightweight containers
+        # that provide a partial settings object instead of application Settings.
         return RuntimeConfigSnapshot(
             app_version="0.1.0",
             graph_version="query-v1",
@@ -82,7 +86,7 @@ def runtime_snapshot(request: Request) -> RuntimeConfigSnapshot:
                 getattr(settings, "max_parallel_subagents_per_run", 3)
             ),
         )
-    except (TypeError, ValueError) as error:
+    except (QueryCompositionError, TypeError, ValueError) as error:
         raise ApiException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             error_code="RUNTIME_SNAPSHOT_UNAVAILABLE",

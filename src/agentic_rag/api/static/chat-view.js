@@ -47,9 +47,15 @@
     } catch (_) { return null; }
   }
   function answerPresentation(run) {
-    if (run?.answer_protocol_version === "answer-v2" && run.answer?.protocol_version === "answer-v2" && typeof run.answer.text === "string") {
+    if (["answer-v2", "answer-v3"].includes(run?.answer_protocol_version) && run.answer?.protocol_version === run.answer_protocol_version && typeof run.answer.text === "string") {
       const labels = { pending: "答案核验中", passed: "答案核验通过", failed: "答案核验未通过，请核对依据", unavailable: "答案核验不可用" };
       const stream = run.answer.stream_status;
+      if (run.answer_protocol_version === "answer-v3" && !["interrupted", "cancelled"].includes(stream)) {
+        if (["chat", "clarification"].includes(run.answer.mode))
+          return { text: run.answer.text, hasSources: false };
+        if (run.answer.mode === "user_input")
+          return { text: run.answer.text + (run.answer.text ? "\n\n依据用户输入" : ""), hasSources: false };
+      }
       const suffix = stream === "interrupted" ? "生成已中断" : stream === "cancelled" ? "生成已停止" : labels[run.answer.faithfulness] || "答案核验不可用";
       return { text: run.answer.text + (run.answer.text ? "\n\n" : "") + suffix, hasSources: run.status === "completed" && (run.answer.evidence_ids || []).length > 0 };
     }
@@ -100,7 +106,7 @@
     };
   }
   function turnText(run) {
-    if (run.answer_protocol_version === "answer-v2" && run.answer?.text) return answerPresentation(run)?.text || "处理中";
+    if (["answer-v2", "answer-v3"].includes(run.answer_protocol_version) && run.answer?.text) return answerPresentation(run)?.text || "处理中";
     if (run.status === "queued") return "等待中";
     if (run.status === "cancel_requested") return "正在停止";
     if (run.status === "running") return phaseLabels[run.phase] || "处理中";

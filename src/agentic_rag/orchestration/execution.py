@@ -4,13 +4,15 @@ from datetime import UTC, datetime
 from typing import Any
 
 from agentic_rag.domain.models import UserScope
+from agentic_rag.observability.logging import AgentEventEmitter, event_emission_scope
 from agentic_rag.orchestration.agents import AnalysisAgent, AnalysisResult, GroupGrader, RetrievalAgent, T
 from agentic_rag.orchestration.analysis_assessment import assess, load_inputs
 from agentic_rag.orchestration.budgeting import reserve, settle
 from agentic_rag.orchestration.contracts import CandidateResult, Criterion, Gap, PreparedBundle, TaskSpec
 from agentic_rag.orchestration.evidence import EvidencePreparer
 from agentic_rag.orchestration.store import CoordinationStore, WorkClaim
-from agentic_rag.orchestration.supervisor import Supervisor
+from agentic_rag.persistence.artifacts import ArtifactStore
+from agentic_rag.persistence.repositories import EventRepository
 from agentic_rag.retrieval.models import RetrievalRequest
 from agentic_rag.retrieval.query_context import QueryBusinessContext, business_kwargs
 from agentic_rag.runtime.model_gateway import ModelCall, ModelGateway
@@ -21,7 +23,7 @@ class ModelExecution:
     def __init__(self, store: CoordinationStore, claim: WorkClaim, gateway: ModelGateway) -> None:
         self.store, self.claim, self.gateway = store, claim, gateway
         self.scope = UserScope(user_id=claim.user_id)
-        self.question = claim.state["question"]
+        self.question = claim.state.get("resolved_question", claim.state["question"]) if claim.stage == "grade" else claim.state["question"]
         raw_business = claim.state.get("business_context")
         self.business_context = QueryBusinessContext.model_validate(raw_business) if raw_business is not None else None
         self.snapshot = RuntimeConfigSnapshot.model_validate(claim.state["snapshot"])
@@ -30,10 +32,16 @@ class ModelExecution:
         await self.store.consume_budget(self.claim, kind, amount)
 
     async def structured(self, role: str, payload: dict[str, Any], schema: type[T], *, light: bool = False) -> T:
+        # Review stages are always pinned to the snapshot's light deployment.
+        review = role in {"evidence_grader", "analysis_assessment", "final_faithfulness"}
+        light = light or review
         # Parallel dispatch contracts and analysis reports need more room than
         # smaller structured stages; reservations still clamp to durable limits.
         reservation_id, max_tokens, attempts = await reserve(self.store, self.claim, 100000 if role == "analysis" else 8192 if role == "supervisor" else 4096)
         remaining = (self.claim.deadline - datetime.now(UTC)).total_seconds()
+        if review and self.snapshot.orchestration_version == "supervisor-v2":
+            # The gateway shares one deadline across attempts and JSON repair.
+            remaining = min(remaining, self.snapshot.supervisor_review_timeout_seconds or 15.0)
         if remaining <= 0:
             raise TimeoutError("run deadline exhausted")
         # Stage rules are repository-owned instructions, not retrieved/user data.
@@ -56,26 +64,57 @@ class ModelExecution:
 
 
 class StageExecutor:
-    def __init__(self, store: CoordinationStore, gateway: ModelGateway, *, retrieval: Any = None, preparer: EvidencePreparer | None = None) -> None:
+    def __init__(
+        self, store: CoordinationStore, gateway: ModelGateway, *, retrieval: Any = None,
+        preparer: EvidencePreparer | None = None, event_repository: EventRepository | None = None,
+        artifacts: ArtifactStore | None = None,
+    ) -> None:
         self.store, self.gateway, self.retrieval, self.preparer = store, gateway, retrieval, preparer
-        self.supervisor = Supervisor()
+        self.event_repository, self.artifacts = event_repository, artifacts
 
     async def __call__(self, claim: WorkClaim) -> dict[str, Any]:
         execution = ModelExecution(self.store, claim, self.gateway)
+        if execution.snapshot.evaluation is None or self.event_repository is None:
+            return await self._execute(claim, execution)
+        emitter = AgentEventEmitter(
+            self.event_repository, self.artifacts, runtime_config_snapshot_id=execution.snapshot.snapshot_id,
+        )
+        async with event_emission_scope(emitter, claim.run_id, claim.stage, user_id=claim.user_id):
+            return await self._execute(claim, execution)
+
+    async def _execute(self, claim: WorkClaim, execution: ModelExecution) -> dict[str, Any]:
         stage, payload = claim.stage, claim.payload
         if stage == "route":
-            return (await self.supervisor.route(claim.state["question"], execution)).model_dump(mode="json")
+            if execution.snapshot.orchestration_version == "supervisor-v2":
+                raise ValueError("route is not a v2 stage")
+            from agentic_rag.orchestration.supervisor import Supervisor
+            return (await Supervisor().route(claim.state["question"], execution)).model_dump(mode="json")
         if stage == "supervisor":
-            return {"input_hash": payload["input_hash"], "decision": (await self.supervisor.decide(claim.state, claim.state.get("feedback", []), execution)).model_dump(mode="json")}
+            if execution.snapshot.orchestration_version == "supervisor-v2":
+                from agentic_rag.orchestration.supervisor_tools import choose
+                decision = await choose(claim.state, execution)
+            else:
+                from agentic_rag.orchestration.supervisor import Supervisor
+                decision = await Supervisor().decide(claim.state, claim.state.get("feedback", []), execution)
+            return {"input_hash": payload["input_hash"], "decision": decision.model_dump(mode="json")}
         if stage == "fast_retrieval":
             await execution.debit("queries")
-            candidate = await self.retrieval.retrieve_candidates(RetrievalRequest(query=claim.state["question"]), execution.scope, execution.snapshot, **business_kwargs(execution.business_context))
-            return CandidateResult(origin_key="fast", origin="fast_pipeline", criterion_ids=("answer",), candidates=(candidate,)).model_dump(mode="json")
+            query = payload.get("query", claim.state["question"])
+            candidate = await self.retrieval.retrieve_candidates(RetrievalRequest(query=query), execution.scope, execution.snapshot, **business_kwargs(execution.business_context))
+            if any(hit.user_id != execution.scope.user_id for hit in candidate.hits):
+                raise ValueError("fast retrieval returned another user's source")
+            return CandidateResult(origin_key=payload.get("group_key", "fast"), origin="fast_pipeline", criterion_ids=("answer",), candidates=(candidate,)).model_dump(mode="json")
         if stage == "prepare":
             frozen = await self.store.read_snapshot(payload["snapshot_id"])
             candidates = [CandidateResult.model_validate((await self.store.read_result(r["result_id"]))["payload"]) for member in frozen["members"] for r in member["results"]]
             assert self.preparer is not None
-            return (await self.preparer.prepare(candidates, [Criterion.model_validate(c) for c in frozen["criteria"]], execution.scope, execution.snapshot, coverage_aliases={m["task_key"]: tuple(m["criterion_ids"]) for m in frozen["members"] if m.get("origin") == "fast_pipeline" and "criterion_ids" in m})).model_dump(mode="json")
+            return (await self.preparer.prepare(
+                candidates, [Criterion.model_validate(c) for c in frozen["criteria"]],
+                execution.scope, execution.snapshot,
+                question=claim.state.get("resolved_question", execution.question),
+                coverage_aliases={m["task_key"]: tuple(m["criterion_ids"]) for m in frozen["members"]
+                                  if m.get("origin") == "fast_pipeline" and "criterion_ids" in m},
+            )).model_dump(mode="json")
         if stage == "grade":
             bundle = PreparedBundle.model_validate((await self.store.read_result(payload["bundle_ref"]))["payload"])
             group = claim.state["groups"][payload["group_key"]]

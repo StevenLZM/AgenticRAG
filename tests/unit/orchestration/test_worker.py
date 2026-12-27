@@ -7,6 +7,59 @@ from tests.unit.orchestration.test_store import dispatch  # noqa: F401
 from tests.unit.orchestration.test_evidence import candidate, ranked
 
 
+async def test_coordinator_polls_streams_without_blocking_and_detects_activity(store):
+    from unittest.mock import AsyncMock
+    from agentic_rag.orchestration.service import CoordinationService
+    from tests.unit.orchestration.test_full_path import Broker
+    broker = Broker()
+    broker.consume = AsyncMock(wraps=broker.consume)
+    service = CoordinationService(store, broker, worker_id="coordinator")
+    assert await service.tick(public_runs=False)
+    assert len(broker.consume.await_args_list) == 3
+    assert all(call.args[-1] is None for call in broker.consume.await_args_list)
+    await store.cancel("run-1", "user-1")
+    assert not await service.tick(public_runs=False)
+
+
+async def test_coordinator_uses_shorter_wait_only_when_active(monkeypatch):
+    from unittest.mock import AsyncMock
+    from agentic_rag.orchestration.service import CoordinationService
+    service = CoordinationService(None, None, worker_id="coordinator")
+    service.tick = AsyncMock(side_effect=[True, False])
+    stop, waits = asyncio.Event(), []
+    async def wait(coro, timeout):
+        coro.close()
+        waits.append(timeout)
+        if len(waits) == 2:
+            stop.set()
+    monkeypatch.setattr(asyncio, "wait_for", wait)
+    await service.run_forever(stop)
+    assert 0 < waits[0] < waits[1] <= 0.25
+
+
+@pytest.mark.parametrize("offline", [False, True])
+async def test_worker_fast_handoff_then_idle_backoff_with_sql_fallback(monkeypatch, offline):
+    from unittest.mock import AsyncMock
+    from redis.exceptions import ConnectionError as RedisConnectionError
+    from agentic_rag.orchestration.worker import AgentWorker
+    from tests.unit.orchestration.test_full_path import Broker
+    broker = Broker()
+    broker.consume = AsyncMock(side_effect=RedisConnectionError if offline else None, return_value=[])
+    worker = AgentWorker(None, None, worker_id="worker", role="all", broker=broker)
+    worker.run_one = AsyncMock(side_effect=[True] + [False] * 8)
+    stop, waits = asyncio.Event(), []
+    async def wait(coro, timeout):
+        coro.close()
+        waits.append(timeout)
+        if len(waits) == 6:
+            stop.set()
+    monkeypatch.setattr(asyncio, "wait_for", wait)
+    await worker.run_forever(stop)
+    assert all(call.args[-1] is None for call in broker.consume.await_args_list)
+    assert 0 < waits[0] < waits[-1] == .5 and waits == sorted(waits)
+    assert 2 <= worker.run_one.await_count <= 3  # rapid polls do not rescan idle SQL
+
+
 async def test_two_independent_workers_execute_once_and_join_after_restart(store):
     module = import_module("agentic_rag.orchestration.worker")
     work = await dispatch(store)

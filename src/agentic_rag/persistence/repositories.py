@@ -485,6 +485,7 @@ class ParentChunk:
     heading_path: tuple[str, ...] = ()
     ast_locator: str | None = None
     index_generation: str | None = None
+    content_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1381,6 +1382,7 @@ class SqlAlchemyParentRepository(_SqlAlchemyRepository):
                 heading_path=_coerce_heading_path(row.get("heading_path")),
                 ast_locator=row["ast_locator"],
                 index_generation=row["index_generation"],
+                content_type=row["content_type"],
             )
             for row in rows
         }

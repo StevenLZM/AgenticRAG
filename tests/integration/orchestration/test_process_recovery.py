@@ -30,7 +30,8 @@ async def process(dsn, mode, arg):
     return proc.returncode, output.decode()
 
 
-async def test_worker_kill_and_coordinator_restart_with_real_redis(tmp_path):
+@pytest.mark.parametrize("use_tools", [False, True], ids=["legacy", "supervisor-v2"])
+async def test_worker_kill_and_coordinator_restart_with_real_redis(tmp_path, use_tools):
     binary = shutil.which("redis-server")
     if not binary:
         pytest.skip("redis-server executable unavailable")
@@ -54,8 +55,28 @@ async def test_worker_kill_and_coordinator_restart_with_real_redis(tmp_path):
         async with engine.begin() as connection:
             await connection.run_sync(schema.metadata.create_all)
         store = CoordinationStore(async_sessionmaker(engine, expire_on_commit=False), enforce_source_access=False)
-        await store.initialize(run_id="run-1", user_id="user-1", question="Compare revenues", snapshot=SNAPSHOT)
-        work = await store.submit_plan("run-1", "decision", 0, plan())
+        snapshot = SNAPSHOT.model_copy(update={
+            "graph_version": "supervisor-v2", "orchestration_version": "supervisor-v2",
+            "answer_protocol_version": "answer-v3",
+        }) if use_tools else SNAPSHOT
+        await store.initialize(run_id="run-1", user_id="user-1", question="Compare revenues", snapshot=snapshot)
+        url = f"redis://127.0.0.1:{port}/0"
+        if use_tools:
+            item, = await store.list_ready("supervisor")
+            claim = await store.claim(item["id"], "supervisor")
+            await store.submit_result(claim, {
+                "input_hash": item["payload"]["input_hash"],
+                "decision": {"calls": [{"name": "spawn_agents", "args": {"tasks": [
+                    {"key": key, "objective": f"Revenue of {key}", "role": "retrieval"}
+                    for key in ("r1", "r2")
+                ]}}]},
+            })
+            code, output = await process(dsn, "coordinate", url)
+            assert code == 0, output
+            jobs = await store.list_ready("retrieval")
+            work = [job["id"] for job in sorted(jobs, key=lambda j: j["payload"]["task_key"])]
+        else:
+            work = await store.submit_plan("run-1", "decision", 0, plan())
         completed, crashed = await asyncio.gather(process(dsn, "complete", work[0]), process(dsn, "crash", work[1]))
         assert completed[0] == 0, completed[1]
         assert crashed[0] == 17, crashed[1]
@@ -63,7 +84,6 @@ async def test_worker_kill_and_coordinator_restart_with_real_redis(tmp_path):
         assert state["data"]["tasks"]["r2"]["usage"]["queries"] == 1
         async with store.session_factory.begin() as db:
             await db.execute(update(schema.work_items).where(schema.work_items.c.id == work[1]).values(lease_until=datetime.now(UTC) - timedelta(seconds=60)))
-        url = f"redis://127.0.0.1:{port}/0"
         code, output = await process(dsn, "coordinate", url)
         assert code == 0, output
         code, output = await process(dsn, "complete", work[1])
@@ -75,14 +95,19 @@ async def test_worker_kill_and_coordinator_restart_with_real_redis(tmp_path):
         restored = CoordinationStore(store.session_factory)
         state = await restored.read_run("run-1")
         assert state["data"]["tasks"]["r2"]["usage"]["queries"] == 2
-        assert state["data"]["groups"]["g1"]["snapshot_id"]
-        assert len(await restored.list_ready("prepare")) == 1
+        expected = {"r1", "r2"} if use_tools else {"g1"}
+        assert all(state["data"]["groups"][key]["snapshot_id"] for key in expected)
+        assert len(await restored.list_ready("prepare")) == len(expected)
+        if use_tools:
+            assert state["data"]["decision_count"] == 1
+            assert len(state["data"]["tool_calls"]) == 1
+            assert not await restored.list_ready("supervisor")
         async with store.session_factory() as db:
             count = (await db.execute(select(schema.inbox))).mappings().all()
-        assert len(count) == 2
+        assert len(count) == (3 if use_tools else 2)
         code, output = await process(dsn, "coordinate", url)
         assert code == 0, output
-        assert len(await restored.list_ready("prepare")) == 1
+        assert len(await restored.list_ready("prepare")) == len(expected)
     finally:
         await redis.aclose()
         await engine.dispose()

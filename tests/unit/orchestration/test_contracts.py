@@ -56,8 +56,22 @@ def test_dispatch_rejects_same_group_dependency_barrier():
         "tasks": [task_payload(), task_payload("r2", dependencies=[{"task_key": "r1"}])],
         "groups": [group_payload("r1", "r2")],
     })
-    with pytest.raises(ValueError, match="group|barrier"):
+    with pytest.raises(ValueError, match="same-group dependency"):
         validate(plan)
+
+
+@pytest.mark.parametrize("upstream", ["retrieval", "analysis"])
+def test_retrieval_cannot_consume_prior_task_results(upstream):
+    from agentic_rag.orchestration.contracts import DispatchPlan, TaskSpec
+    from agentic_rag.orchestration.validation import validate_dispatch
+
+    existing = TaskSpec.model_validate(task_payload("first", role=upstream))
+    plan = DispatchPlan.model_validate({
+        "tasks": [task_payload("next", dependencies=[{"task_key": "first", "allow_partial": True}])],
+        "groups": [group_payload("next")],
+    })
+    with pytest.raises(ValueError, match="retrieval tasks.*dependencies"):
+        validate_dispatch(plan, {"first": existing})
 
 
 def test_optional_only_group_cannot_freeze_before_any_result():
@@ -111,3 +125,16 @@ def test_findings_without_sources_are_schema_errors_eligible_for_bounded_model_r
         raw["evidence_refs"] = refs
     with pytest.raises(ValidationError, match="evidence_refs"):
         Finding.model_validate(raw)
+
+
+def test_retrieved_analysis_needs_read_access_before_work_is_enqueued():
+    from agentic_rag.orchestration.contracts import DispatchPlan, TaskSpec
+    from agentic_rag.orchestration.validation import validate_dispatch
+
+    raw = task_payload("math", role="analysis", dependencies=[{"task_key": "r1"}])
+    raw["tools"]["allowed"] = ["calculate"]
+    plan = DispatchPlan.model_validate({"tasks": [raw]})
+    with pytest.raises(ValueError, match="read_evidence"):
+        validate_dispatch(plan, {"r1": TaskSpec.model_validate(task_payload())})
+    raw["dependencies"] = []
+    validate_dispatch(DispatchPlan.model_validate({"tasks": [raw]}))

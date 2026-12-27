@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one supervisor-v1 role in an independent process."""
+"""Run a Supervisor role for both current and draining Run snapshots."""
 from __future__ import annotations
 
 import argparse

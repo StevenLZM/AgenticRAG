@@ -28,6 +28,42 @@ async def finish_candidate(store, work_id, key):
     return await store.submit_result(claim, candidate(key, "revenue", ranked()).model_dump(mode="json"))
 
 
+async def test_mysql_json_roundtrip_binds_candidate_and_frozen_reference_to_stored_scores(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy import func, text
+
+    from agentic_rag.orchestration import store_sql
+    from agentic_rag.orchestration.contracts import content_hash
+
+    work = await dispatch(store)
+    await finish_candidate(store, work[1], "r2")
+    claim = await store.claim(work[0], "worker-r1")
+    # Emulate a real MySQL binary JSON round trip on the offline SQLite store.
+    async with store.session_factory.begin() as db:
+        await db.execute(text("""
+            CREATE TRIGGER mysql_json_scores AFTER INSERT ON agent_task_results
+            BEGIN
+                UPDATE agent_task_results SET payload = replace(
+                    NEW.payload, '0.025779967159277502', '0.025779967159277505'
+                ) WHERE id = NEW.id;
+            END
+        """))
+        dialect = db.bind.dialect
+    sent = candidate("r1", "revenue", ranked(score=0.025779967159277502)).model_dump(mode="json")
+    stored = candidate("r1", "revenue", ranked(score=0.025779967159277505)).model_dump(mode="json")
+    with monkeypatch.context() as patch:
+        patch.setattr(dialect, "name", "mysql")
+        patch.setattr(store_sql, "func", SimpleNamespace(utc_timestamp=lambda _: func.current_timestamp()))
+        result_id = await store.submit_result(claim, sent)
+    row = await store.read_result(result_id)
+    assert row["payload"] == stored
+    assert row["content_hash"] == content_hash(stored)
+    frozen = await store.collect_group("run-1", "g1")
+    member = next(m for m in frozen["members"] if m["task_key"] == "r1")
+    assert member["results"] == [{"result_id": result_id, "hash": content_hash(stored)}]
+
+
 async def test_plan_replay_is_idempotent_and_conflicting_replay_fails(store):
     first = await dispatch(store)
     second = await dispatch(store)
@@ -132,11 +168,11 @@ async def test_two_independent_stores_cannot_claim_the_same_work(store):
     assert sum(claim is not None for claim in claims) == 1
 
 
-async def prepare_and_grade(store, *, decision="sufficient"):
+async def prepare_and_grade(store, *, decision="sufficient", group_key="g1"):
     from agentic_rag.orchestration.contracts import CandidateResult, Criterion, CriterionCoverage, GradeResult
     from agentic_rag.orchestration.evidence import EvidencePreparer
     from tests.unit.orchestration.test_evidence import Hydrator, SCOPE
-    frozen = await store.collect_group("run-1", "g1")
+    frozen = await store.collect_group("run-1", group_key)
     candidates = []
     for member in frozen["members"]:
         for ref in member["results"]:
@@ -145,10 +181,10 @@ async def prepare_and_grade(store, *, decision="sufficient"):
     prepared = await EvidencePreparer(Hydrator()).prepare(
         candidates, [Criterion.model_validate(c) for c in frozen["criteria"]], SCOPE, SNAPSHOT,
     )
-    work = (await store.list_ready("prepare"))[0]
+    work = next(item for item in await store.list_ready("prepare") if item["payload"]["group_key"] == group_key)
     claim = await store.claim(work["id"], "prepare", 30)
     await store.submit_result(claim, prepared.model_dump(mode="json"))
-    work = (await store.list_ready("grade"))[0]
+    work = next(item for item in await store.list_ready("grade") if item["payload"]["group_key"] == group_key)
     claim = await store.claim(work["id"], "grade", 30)
     refs = tuple(prepared.packed.manifest)
     grade = GradeResult(

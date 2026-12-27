@@ -86,3 +86,13 @@ async def test_runtime_summary_fails_closed_when_snapshot_is_invalid() -> None:
 
     assert response.status_code == 503
     assert response.json()["error_code"] == "RUNTIME_SNAPSHOT_UNAVAILABLE"
+
+
+async def test_summary_advertises_the_frozen_supervisor_answer_protocol():
+    snapshot = SNAPSHOT.model_copy(update={"graph_version": "supervisor-v1",
+        "orchestration_version": "supervisor-v1", "answer_protocol_version": "answer-v2"})
+    app = create_app(cast(Settings, SimpleNamespace()), container=_container(snapshot=snapshot))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        summary = (await client.get("/v1/runtime/summary")).json()
+    assert summary["orchestration_version"] == "supervisor-v1"
+    assert summary["answer_protocol_version"] == "answer-v2"

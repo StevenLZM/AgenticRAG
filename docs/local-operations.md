@@ -1,8 +1,8 @@
 # 本地运行手册
 
-Supervisor / Retrieval / Analysis 新运行时的迁移、角色进程、流式协议、恢复与回滚，见 [专用运行说明](supervisor-runtime.md)。该入口默认关闭，旧 Query Worker 的本地流程仍如下文所述。
+Supervisor / Retrieval / Analysis 新运行时的迁移、角色进程、流式协议、恢复与回滚，见 [专用运行说明](supervisor-runtime.md)。新请求默认由 Supervisor v2 处理。后文涉及 QueryGraph、Router、旧 checkpoint 和旧 Query Worker 的说明仅用于兼容部署。
 
-以下流程仅适用于本地 V1 部署。每次执行命令前先加载本地配置：
+每次执行命令前先加载本地配置：
 
 ```sh
 set -a; source .env.local; set +a
@@ -117,25 +117,16 @@ conda run -n agentic-rag python scripts/check_local_dependencies.py
 conda run -n agentic-rag alembic upgrade head
 ```
 
-`python scripts/run_api.py`、`python scripts/run_query_worker.py` 和 `python scripts/run_ingestion_worker.py` 都是阻塞进程。必须在三个独立终端（或三个受监督的后台进程）分别启动，不能把它们放入一段串行命令：第一个进程会持续运行，后面的 Worker 永远不会启动。
-
-终端一启动 API：
+默认部署的查询链路需要三个独立终端，分别运行 API、协调器和阶段 Worker。需要入库时在第四个终端启动入库 Worker。这些命令都会启动前台阻塞进程，各进程使用相同配置。
 
 ```sh
 conda run -n agentic-rag python scripts/run_api.py --grace-seconds 30
-```
-
-终端二启动 Query Worker：
-
-```sh
-conda run -n agentic-rag python scripts/run_query_worker.py
-```
-
-终端三启动 Ingestion Worker：
-
-```sh
+conda run -n agentic-rag python scripts/run_agent_worker.py --role coordinator
+conda run -n agentic-rag python scripts/run_agent_worker.py --role all
 conda run -n agentic-rag python scripts/run_ingestion_worker.py
 ```
+
+一个 `all` 进程一次执行一个工作项。要让独立检索真正并行，可启动多个检索 Worker，注意每个实例的重排模型内存占用。旧 QueryGraph 部署使用 `AGENTIC_RAG_SUPERVISOR_ENABLED=false`，查询侧启动 `python scripts/run_query_worker.py`。切换前让旧部署处理完在途任务。
 
 API 启动后可访问 `/health/live`；只有在所有依赖都报告 `available` 后，才使用 `/health/ready`。在浏览器打开 Agentic RAG 控制台，或用以下命令确认同源页面已提供：
 
@@ -219,7 +210,9 @@ Query Outbox 与 Query Worker 是两个不同的生产职责，缺一不可。`P
 
 每个 AgentLoop 节点只执行一个动作，然后通过同节点自边进入下一轮，动作间由 SQLite checkpoint 持久化。新 Run 的 `AGENTIC_RAG_MAX_RESEARCH_ROUNDS` 默认 6、最大 8，创建计划和提交也计入动作预算；单任务最多执行 2 次。计划最多 12 个任务、每项 8 个直接依赖、依赖路径最多 4 个节点。修改环境变量需重启 API/Worker，新设置不覆盖已创建 Run 的运行时快照。
 
-委派使用 asyncio 并行检索 ready Todo，不增加独立调度节点。带依赖的委派任务必须在 `delegate_research.queries` 中提供根据上游事实解析后的检索词；worker 同时接收当轮证据清单、依赖证据和计算结果引用。成功兄弟任务的结果不会因另一任务普通执行异常而丢失。证据充分性仍由 Evidence Grader 判断；返回新 gaps 后必须新增工作再提交。
+委派使用 asyncio 并行检索 ready Todo，不增加独立调度节点。带依赖的委派任务必须在 `delegate_research.queries` 中提供根据上游事实解析后的检索词。worker 同时接收当轮证据清单、依赖证据和计算结果引用。成功兄弟任务的结果不会因另一任务普通执行异常而丢失。
+
+直接检索和委派都在重新打包后记录结果。任务仍有属于自己的正文和所需支持原文时，保留 `completed` 并更新可引用 ID。恢复检查点时也会核对引用和计算结果。若某任务的有效依据全部丢失，任务及依赖它的已完成任务会转为 `blocked`，清除失效输出，尚未开始的下游任务不能执行。证据是否足以作答仍由 Evidence Grader 判断，返回新 gaps 后必须新增工作再提交。
 
 `research_attempt_count` 是跨 QueryGraph 重入且持久化在 QueryState/SQLite checkpoint 的全局研究尝试计数，不是单次 `ResearchAgentLoop` 的局部循环变量，也不是 QueryRun DB 字段。达到当前 `RuntimeConfigSnapshot` 中的上限时，未完成 Todo 会标记为 blocked，查询以 `research_round_limit` 的可观察终态停止，且不再调用模型。这个预算、子 Agent 的超时/取消及证据归并共同防止递归研究消耗失控。
 

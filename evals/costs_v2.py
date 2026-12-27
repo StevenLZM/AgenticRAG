@@ -61,6 +61,30 @@ def provider_requests(timeline):
             "minimum_llm_attempts_from_gateway": expected_llm_attempts}
 
 
+def stage_usage(timeline, pricing: Pricing | None):
+    """Attribute only observed requests to their emitting stage, never infer calls from scheduled work."""
+    grouped = {}
+    for event in timeline:
+        kind = event["event_type"]
+        if kind == "LLM_COMPLETED" or kind.startswith("PROVIDER_REQUEST_"):
+            grouped.setdefault(event.get("node_name") or "unknown", []).append(event)
+    stages = {}
+    for stage, events in grouped.items():
+        usage = provider_requests(events)
+        requests = usage["requests"]
+        observed = usage["status"] == "available"
+        stages[stage] = {
+            "status": usage["status"],
+            "model_operations": sum(e["event_type"] == "LLM_COMPLETED" for e in events) or None,
+            "observed_requests": len(requests),
+            "models": sorted({r["model"] for r in requests if r["model"]}),
+            "input_tokens": sum(r["input_tokens"] for r in requests) if observed else None,
+            "output_tokens": sum(r["output_tokens"] for r in requests) if observed else None,
+            "cost": price_requests(requests, pricing)["value"] if observed else None,
+        }
+    return stages
+
+
 def price_requests(requests, pricing: Pricing | None):
     subtotal, unknown = Decimal(0), 0
     for request in requests:

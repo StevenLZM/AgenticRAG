@@ -578,11 +578,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--stack-allocation is required for scoped runtime collection")
     cases = load_jsonl_dataset(args.dataset)
     async def evaluate() -> dict[str, object]:
+        import httpx
         from agentic_rag.config import Settings
         from evals.clients import HttpQueryClient
         from evals.judge import JudgeConfig, RagasJudge
         from evals.collector import RuntimeCollector
         from evals.real_stack import isolated_environment
+        from evals.runtime_protocol import require_checkpoint_runtime
         from sqlalchemy.ext.asyncio import create_async_engine
 
         # Fail missing dependencies/configuration before submitting any query.
@@ -593,6 +595,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("API endpoint differs from isolated allocation")
         if any(case.user_id != allocation["user_id"] for case in cases):
             raise ValueError("dataset user differs from isolated allocation")
+        async with httpx.AsyncClient(timeout=30) as probe:
+            response = await probe.get(args.base_url.rstrip("/") + "/v1/runtime/summary")
+            response.raise_for_status()
+            require_checkpoint_runtime(response.json())
         judge = RagasJudge(JudgeConfig.from_settings(settings))
         engine = create_async_engine(environment["AGENTIC_RAG_MYSQL_DSN"])
         collector = RuntimeCollector(engine, Path(environment["AGENTIC_RAG_QUERY_CHECKPOINT_PATH"]))

@@ -17,6 +17,11 @@ from agentic_rag.query.evidence_builder import (
     EvidenceItem,
     EvidenceManifestEntry,
     PackedEvidence,
+    evidence_id_for_locator,
+    expand_support_ids,
+    model_evidence_manifest,
+    packed_child_ids,
+    support_links,
 )
 from agentic_rag.query.state import (
     business_from_state,
@@ -36,6 +41,7 @@ from agentic_rag.query.todos import (
 )
 from agentic_rag.query.tools import ResearchContext, ResearchToolset, RetrievalPort
 from agentic_rag.retrieval.models import EvidenceBatch, ParentEvidence
+from agentic_rag.retrieval.query_compiler import preserve_company
 from agentic_rag.runtime.model_gateway import ModelCall, ModelGateway, StructuredOutputValidationError, load_prompt
 from agentic_rag.safety.context import DataEnvelope
 from agentic_rag.query.tool_loop import (
@@ -166,18 +172,31 @@ class ResearchAgentLoop:
         if interrupted:
             observations.append({"kind": "todo_interrupted", "todo_ids": interrupted})
         retrieval_batches = _retrieval_batches(state)
-        checkpoint = state.get("packed_context")
-        if checkpoint is not None and _packed_validation_error(checkpoint, snapshot) is not None:
+        packed = _packed_from_state(state, snapshot)
+        if packed is None:
+            packed = _empty_packed(snapshot)
+            todos, results = _reconcile_outputs(todos, packed, research.get("results"))
             return _result(
-                {**research, "todos": _dump_todos(_block_active(todos)), "observations": [
+                {**research, "todos": _dump_todos(_block_active(todos)), "results": results, "observations": [
                     *observations, {"kind": "evidence_state", "ok": False,
                                     "error_code": "research_evidence_invalid", "retryable": False},
-                ]}, _empty_packed(snapshot), cannot_answer=True,
+                ]}, packed, cannot_answer=True,
                 research_attempt_count=attempt, termination_reason="cannot_answer",
             )
-        packed = _packed_from_state(state, snapshot)
+        checkpoint = packed
+        batches: tuple[EvidenceBatch, ...] = ()
         if retrieval_batches:
-            packed = self._rebuild_working_pack(state, todos, retrieval_batches, context)
+            packed, batches = self._rebuild_working_pack(state, todos, retrieval_batches, context)
+        # A restored pack may have lost inputs. Reconcile before prompting or
+        # claiming work, so a descendant cannot consume a stale result.
+        restored, results = _reconcile_outputs(todos, packed, research.get("results"), batches, checkpoint)
+        if restored != todos:
+            observations.append({
+                "kind": "evidence_repacked",
+                "blocked_todo_ids": [todo.id for todo in restored if todo.status == "blocked"],
+            })
+        todos = restored
+        research["results"] = results
         if attempt >= snapshot.max_research_rounds:
             return _result(
                 {**research, "todos": _dump_todos(_block_active(todos)), "observations": observations},
@@ -192,20 +211,14 @@ class ResearchAgentLoop:
                 return await execute_tool_action(state, action, self._tool_runtime, strategy="research")
         step = await self._execute(action, context, todos, observations, packed, state, attempt)
         todos, packed = step.todos, step.evidence
-        retrieval_batches.extend(step.retrieval_batches)
-        if step.retrieval_batches:
-            packed = self._rebuild_working_pack(state, todos, retrieval_batches, context)
-        # Status is finalized only against the canonical, repacked working set.
-        known = set(packed.manifest)
-        todos = tuple(
-            todo.model_copy(update={"status": "blocked", "evidence_ids": ()})
-            if todo.status == "completed" and todo.evidence_ids
-            and not set(todo.evidence_ids).issubset(known) else todo
-            for todo in todos
-        )
-        raw_results = research.get("results")
-        results = dict(raw_results) if isinstance(raw_results, Mapping) else {}
         results.update(step.task_results)
+        if step.retrieval_batches is not None:
+            if step.retrieval_batches:
+                retrieval_batches.extend(step.retrieval_batches)
+                packed, batches = self._rebuild_working_pack(state, todos, retrieval_batches, context)
+            todos, results = _reconcile_outputs(todos, packed, results, batches, step.evidence)
+            assert isinstance(action, (RetrieveEvidence, DelegateResearch))
+            step.observations.append(_retrieval_observation(action, todos))
         if isinstance(action, CreateTodos) and len(todos) > len(_todos(research.get("todos"))):
             research["needs_replan"] = False
         return _result(
@@ -232,14 +245,26 @@ class ResearchAgentLoop:
             "todos": _dump_todos(todos),
             "observations": observations,
         }
-        staged["packed_context"] = packed.model_dump(mode="json")
+        # Only the model view drops internal locator metadata. Checkpoints and
+        # submission validation continue to use the full packed evidence.
+        staged["packed_context"] = {
+            "manifest": model_evidence_manifest(packed.manifest),
+            "rendered_context": packed.rendered_context,
+        }
         staged["evidence"] = [item.model_dump(mode="json") for item in packed.items]
         prompt_context = await self._context.build(staged)
         if self._tool_runtime is not None:
             prompt_context = {**prompt_context, "tool_runtime": tool_prompt_context(state)}
+        snapshot = snapshot_from_state(state)
+        # Budget the structured operation, including retries and JSON repair.
+        # Leave two shares of the run budget for grading and answer generation.
+        decision_timeout = min(30.0, snapshot.query_run_timeout_seconds / (snapshot.max_research_rounds + 2))
         call = ModelCall(
             model_role="main",
-            snapshot=snapshot_from_state(state),
+            snapshot=snapshot,
+            timeout_seconds=decision_timeout,
+            max_output_tokens=2048,
+            thinking="disabled" if snapshot.main_model_id.startswith("deepseek-") else None,
             messages=(
                 {"role": "system", "content": load_prompt("research_agent_v1").content + (
                     "\nYou may also discover_tools(query) and call_tool(tool_id, arguments) via the shared runtime. "
@@ -268,7 +293,7 @@ class ResearchAgentLoop:
         todos: tuple[TodoItem, ...],
         retrieval_batches: list[dict[str, object]],
         context: ResearchContext,
-    ) -> PackedEvidence:
+    ) -> tuple[PackedEvidence, tuple[EvidenceBatch, ...]]:
         """Repack every raw batch into the one bounded research working set."""
         try:
             batches = tuple(EvidenceBatch.model_validate(value) for value in retrieval_batches)
@@ -280,11 +305,11 @@ class ResearchAgentLoop:
             )
             if _packed_validation_error(packed, context.snapshot):
                 raise ValueError("invalid repacked evidence")
-            return packed
+            return packed, batches
         except (TypeError, ValueError):
             # Invalid checkpointed/raw evidence is never allowed to leak into
             # a prompt; the loop continues with an empty, generation-bound pack.
-            return _empty_packed(context.snapshot)
+            return _empty_packed(context.snapshot), ()
 
     async def _execute(
         self, action: ResearchAction, context: ResearchContext,
@@ -372,8 +397,9 @@ class ResearchAgentLoop:
 
         if isinstance(action, RetrieveEvidence):
             try:
+                query = action.query if context.business_context else preserve_company(action.query, question_from_state(state))
                 batch, addition = await self._tools.retrieve_evidence(
-                    query=action.query, ctx=context, target_id=action.todo_id,
+                    query=query, ctx=context, target_id=action.todo_id,
                 )
                 _validate_packed_inputs((
                     (evidence, tuple(EvidenceBatch.model_validate(raw) for raw in _retrieval_batches(state))),
@@ -385,12 +411,9 @@ class ResearchAgentLoop:
                 return failure("retrieval", "research_evidence_invalid", selected=blocked, terminal=True)
             except Exception:
                 return failure("retrieval", "retrieval_unavailable", selected=blocked, retryable=True)
-            ids = tuple(item.evidence_id for item in addition.items)
+            ids = _target_evidence_ids(addition, action.todo_id)
             completed = TodoReducer.complete(claimed, action.todo_id, evidence_ids=ids) if ids else blocked
-            return _Step(completed, [*observations, {
-                "kind": "retrieval", "ok": bool(ids), "todo_id": action.todo_id,
-                "evidence_ids": list(ids),
-            }], evidence, retrieval_batches=[batch.model_dump(mode="json")])
+            return _Step(completed, observations, evidence, retrieval_batches=[batch.model_dump(mode="json")])
 
         assert isinstance(action, DelegateResearch)
         if self._subagents is None:
@@ -405,6 +428,13 @@ class ResearchAgentLoop:
             ) for todo in selected
         }
         memory = state.get("memory_context", {})
+        queries = dict(action.queries)
+        if not context.business_context:
+            for todo in selected:
+                query = queries.get(todo.id, todo.title)
+                focused = preserve_company(query, question_from_state(state))
+                if focused != query:
+                    queries[todo.id] = focused
         try:
             delegated = await self._subagents.delegate(
                 selected, context,
@@ -412,7 +442,7 @@ class ResearchAgentLoop:
                 resolved_todo_ids=frozenset(todo.id for todo in todos if todo.status == "completed"),
                 packed_evidence=evidence, dependency_inputs=dependency_inputs,
                 task_results=_research_state(state).get("results", {}),
-                queries=action.queries,
+                queries=queries,
                 memory_summary=str(memory.get("rendered_context", "")) if isinstance(memory, Mapping) else "",
             )
         except asyncio.CancelledError:
@@ -441,16 +471,13 @@ class ResearchAgentLoop:
         updated = claimed
         completed_ids = []
         for result in delegated.results:
-            ids = tuple(item.evidence_id for item in result.evidence.items)
+            ids = _target_evidence_ids(result.evidence, result.todo_id)
             if ids:
                 updated = TodoReducer.complete(updated, result.todo_id, evidence_ids=ids)
                 completed_ids.append(result.todo_id)
         blocked_ids = tuple(key for key in todo_ids if key not in completed_ids)
         updated = TodoReducer.block_many(updated, blocked_ids)
-        return _Step(updated, [*observations, {
-            "kind": "delegate", "ok": True, "completed_todo_ids": sorted(completed_ids),
-            "blocked_todo_ids": sorted(blocked_ids),
-        }], evidence, retrieval_batches=[
+        return _Step(updated, observations, evidence, retrieval_batches=[
             result.batch.model_dump(mode="json") for result in delegated.results if result.batch is not None
         ])
 
@@ -466,8 +493,78 @@ class _Step:
     submitted: bool = False
     cannot_answer: bool = False
     termination_reason: str | None = None
-    retrieval_batches: list[dict[str, object]] = field(default_factory=list)
+    # None means no successful retrieval action. An empty list is possible
+    # when all delegated children timed out and still needs an observation.
+    retrieval_batches: list[dict[str, object]] | None = None
     task_results: dict[str, object] = field(default_factory=dict)
+
+
+def _target_evidence_ids(packed: PackedEvidence, todo_id: str) -> tuple[str, ...]:
+    return tuple(item.evidence_id for item in packed.items
+                 if item.source_kind == "parent_chunk" and todo_id in item.covered_target_ids)
+
+
+def _retains_original_hit(
+    todo: TodoItem, item: EvidenceItem, batches: tuple[EvidenceBatch, ...], previous: PackedEvidence | None,
+) -> bool:
+    """A different anchor can represent this Todo only if its own hit still fits."""
+    for batch in batches:
+        if todo.id not in batch.target_ids:
+            continue
+        for parent in batch.parents:
+            if not (parent.ast_locator or "").lstrip().startswith("{"):
+                continue
+            try:
+                retained = set(packed_child_ids(item, parent))
+                if not retained:
+                    continue
+                if any(hit.child_id in retained and evidence_id_for_locator(parent, hit.ast_locator) in todo.evidence_ids
+                       for hit in parent.child_hits):
+                    return True
+                # A previous merge may already have replaced the original
+                # locator. Require the same target hit in both excerpts.
+                if previous and any(
+                    prior.evidence_id in todo.evidence_ids and todo.id in prior.covered_target_ids
+                    and retained.intersection(packed_child_ids(prior, parent)) for prior in previous.items
+                ):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def _reconcile_outputs(
+    todos: tuple[TodoItem, ...], packed: PackedEvidence, raw_results: object,
+    batches: tuple[EvidenceBatch, ...] = (), previous: PackedEvidence | None = None,
+) -> tuple[tuple[TodoItem, ...], dict[str, object]]:
+    """Retain only this task's surviving bodies, plus their exact source closure."""
+    results = raw_results if isinstance(raw_results, Mapping) else {}
+    links = support_links(packed)
+    retained = {}
+    for todo in todos:
+        if todo.status == "completed" and todo.evidence_ids:
+            bodies = {
+                item.evidence_id for item in packed.items
+                if item.source_kind == "parent_chunk" and todo.id in item.covered_target_ids
+                and (item.evidence_id in todo.evidence_ids or _retains_original_hit(todo, item, batches, previous))
+            }
+            ids = expand_support_ids(bodies, links)
+            retained[todo.id] = tuple(item.evidence_id for item in packed.items if item.evidence_id in ids)
+    updated = TodoReducer.rebind_outputs(todos, retained, results)
+    return updated, {todo.result_ref: results[todo.result_ref] for todo in updated if todo.result_ref}
+
+
+def _retrieval_observation(
+    action: RetrieveEvidence | DelegateResearch, todos: tuple[TodoItem, ...],
+) -> dict[str, object]:
+    by_id = {todo.id: todo for todo in todos}
+    if isinstance(action, RetrieveEvidence):
+        todo = by_id[action.todo_id]
+        return {"kind": "retrieval", "ok": todo.status == "completed", "todo_id": todo.id,
+                "evidence_ids": list(todo.evidence_ids)}
+    completed = {key for key in action.todo_ids if by_id[key].status == "completed"}
+    return {"kind": "delegate", "ok": bool(completed), "completed_todo_ids": sorted(completed),
+            "blocked_todo_ids": sorted(set(action.todo_ids) - completed)}
 
 
 def _parse_action(value: object) -> ResearchAction:
@@ -519,19 +616,15 @@ def _empty_packed(snapshot: Any) -> PackedEvidence:
     )
 
 
-def _packed_from_state(state: QueryState, snapshot: Any) -> PackedEvidence:
+def _packed_from_state(state: QueryState, snapshot: Any) -> PackedEvidence | None:
     value = state.get("packed_context")
-    if not isinstance(value, Mapping):
+    if value is None:
         return _empty_packed(snapshot)
     try:
         packed = PackedEvidence.model_validate(value)
     except (TypeError, ValueError):
-        return _empty_packed(snapshot)
-    return (
-        packed
-        if _packed_validation_error(packed, snapshot) is None
-        else _empty_packed(snapshot)
-    )
+        return None
+    return packed if _packed_validation_error(packed, snapshot) is None else None
 
 
 def _packed_validation_error(value: object, snapshot: Any) -> str | None:
@@ -567,6 +660,10 @@ def _packed_validation_error(value: object, snapshot: Any) -> str | None:
         )
     if packed.rendered_context != "\n".join(rendered):
         return "rendered_context_mismatch"
+    try:
+        support_links(packed)
+    except ValueError:
+        return "scope_evidence_missing"
     return None
 
 
@@ -623,14 +720,16 @@ def _validate_packed_inputs(
                 locators.setdefault(key, set()).update(hit.ast_locator for hit in parent.child_hits)
         for item in packed.items:
             manifest = packed.manifest[item.evidence_id]
-            key = (item.parent_id, item.document_version_id)
-            backed = key in locators
-            if backed and (
-                sources[key].document_id != item.document_id
-                or sources[key].heading_path != item.heading_path
-                or item.ast_locator not in locators[key]
-            ):
-                raise ValueError("evidence does not match its raw source")
+            backed = False
+            if item.parent_id is not None:
+                key = (item.parent_id, item.document_version_id)
+                backed = key in locators
+                if backed and (
+                    sources[key].document_id != item.document_id
+                    or sources[key].heading_path != item.heading_path
+                    or item.ast_locator not in locators[key]
+                ):
+                    raise ValueError("evidence does not match its raw source")
             prior = selected.get(item.evidence_id)
             if prior is not None:
                 prior_item, prior_manifest, prior_backed = prior

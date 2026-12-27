@@ -68,6 +68,108 @@ async def test_calculator_result_completes_only_selected_todo():
     assert update["research"]["results"][a["result_ref"]]["value"] == 5
 
 
+async def test_rebinding_includes_required_sources_but_excerpts_alone_cannot_complete_a_task(tmp_path):
+    from tests.unit.query.test_context_evidence import built, pack, plan
+
+    hydrator, _, hit, parent = await built(tmp_path)
+    packed = await pack(hydrator, hit, parent, query_plan=await plan())
+    body = next(item.evidence_id for item in packed.items if item.source_kind == "parent_chunk")
+    excerpts = tuple(item.evidence_id for item in packed.items if item.source_kind == "canonical_excerpt")
+    assert len(excerpts) == 2
+    state = state_with(
+        todo("amount", status="completed", evidence_ids=(body,)),
+        todo("other", status="completed", evidence_ids=excerpts),
+    )
+    state["runtime_config_snapshot"]["index_generation"] = packed.index_generation
+    state["packed_context"] = packed.model_dump(mode="json")
+    result = await loop([{"action": "submit_evidence"}]).ainvoke(state)
+    amount, other = result["research"]["todos"]
+    assert amount["status"] == "completed"
+    assert set(amount["evidence_ids"]) == {body, *excerpts}
+    assert other["status"] == "blocked" and not other["evidence_ids"]
+
+
+@pytest.mark.parametrize("position,opaque,expected", [
+    (1, False, "completed"),
+    (-1, False, "blocked"),
+    (1, True, "blocked"),
+])
+async def test_same_parent_new_anchor_requires_the_original_child_range(position, opaque, expected):
+    from agentic_rag.retrieval.models import EvidenceBatch
+    from tests.unit.query.test_structured_evidence import _chunks, _words, _parent, _hit
+
+    _, parent, _ = _chunks("paragraph", (_words(0, 395),))
+
+    class Retrieval:
+        async def retrieve(self, request, scope, snapshot):
+            hit = _hit(parent.children[{"a": 0, "b": position, "c": 2}[request.query]])
+            if opaque:
+                hit = hit.model_copy(update={"ast_locator": f"legacy:{request.query}"})
+            source = _parent(parent, hit)
+            if request.query == "c":
+                source = source.model_copy(update={"rerank_score": 2.0})
+            if opaque:
+                source = source.model_copy(update={"ast_locator": "legacy"})
+            return EvidenceBatch(query=request.query, parents=(source,))
+
+    state = state_with(todo("a"), todo("b"), todo("c", blocked_by=("a", "b")))
+    state["runtime_config_snapshot"]["max_research_rounds"] = 3
+    agent = loop([{"action": "retrieve_evidence", "todo_id": k, "query": k} for k in "abc"], Retrieval())
+    state.update(await agent.ainvoke(state))
+    state.update(await agent.ainvoke(state))
+    assert len(state["evidence"]) == 1
+    a, b, _ = state["research"]["todos"]
+    assert a["status"] == "completed" and a["evidence_ids"]
+    assert b["status"] == expected
+    assert b["evidence_ids"] == (a["evidence_ids"] if expected == "completed" else [])
+    assert state["research"]["observations"][-1]["evidence_ids"] == b["evidence_ids"]
+    if expected == "completed":
+        # A later higher-ranking hit changes the shared anchor again. B's
+        # stored ID now points to A's anchor, but B's own hit is still visible.
+        state.update(await agent.ainvoke(state))
+        assert len(state["evidence"]) == 1
+        new_id = state["evidence"][0]["evidence_id"]
+        assert new_id not in a["evidence_ids"]
+        assert all(t["status"] == "completed" and t["evidence_ids"] == [new_id]
+                   for t in state["research"]["todos"])
+
+
+@pytest.mark.parametrize("missing", [{"evidence_ids": ("lost",)}, {"result_ref": "missing"}])
+async def test_resume_invalidates_stale_dependencies_before_the_next_action(missing):
+    state = state_with(
+        todo("c", blocked_by=("b",)),
+        todo("b", blocked_by=("a",), status="completed", result_ref="calc:b"),
+        todo("a", status="completed", **missing),
+        todo("independent", status="completed", result_ref="calc:independent"),
+    )
+    state["research"]["results"] = {"calc:b": {"value": 42}, "calc:independent": {"value": 1}}
+    state["research"]["observations"] = [
+        {"kind": "calculator", "todo_id": "b", "ok": True, "result_ref": "calc:b", "value": 42},
+    ]
+    prompts = []
+
+    class RecordingGateway(ScriptedGateway):
+        async def complete_structured(self, call, schema):
+            prompts.append(json.loads(call.messages[-1]["content"]))
+            return await super().complete_structured(call, schema)
+
+    retrieval = FakeRetrieval()
+    agent = ResearchAgentLoop(ResearchLoopDependencies(
+        gateway=RecordingGateway([{"action": "retrieve_evidence", "todo_id": "c", "query": "dates"}]),
+        retrieval=retrieval, evidence_builder=EvidenceBuilder(),
+    ))
+    result = await agent.ainvoke(state)
+    assert retrieval.calls == 0
+    assert prompts[0]["transition_contract"]["upstream_blocked_todo_ids"] == ["c"]
+    assert prompts[0]["latest_observation"].get("result_ref") is None
+    assert prompts[0]["task_results"] == result["research"]["results"] == {"calc:independent": {"value": 1}}
+    _, b, a, independent = result["research"]["todos"]
+    assert a["status"] == b["status"] == "blocked"
+    assert a["evidence_ids"] == [] and a["result_ref"] is b["result_ref"] is None
+    assert independent["status"] == "completed"
+    assert result["research"]["observations"][-1]["error_code"] == "todo_not_ready"
+
+
 @pytest.mark.parametrize("action", [
     {"action": "update_todos", "updates": [{"todo_id": "a", "status": "completed"}]},
     {"action": "retrieve_evidence", "query": "bypass"},

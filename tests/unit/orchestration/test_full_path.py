@@ -65,9 +65,8 @@ class Gateway:
             value = {"bundle_hash": data["bundle_hash"], "decision": "sufficient", "coverage": [{"criterion_id": c["id"], "status": "supported", "evidence_refs": data["evidence_ids"]} for c in data["criteria"]]}
         elif name == "AnalysisDraft":
             b = data["inputs"][0]["bundle"]
-            from agentic_rag.orchestration.contracts import PreparedBundle
             item = b["packed"]["items"][0]
-            operands = [{"value": value, "evidence_ref": item["evidence_id"], "bundle_hash": PreparedBundle.model_validate(b).bundle_hash,
+            operands = [{"value": value, "evidence_ref": item["evidence_id"], "bundle_hash": data["inputs"][0]["grade"]["bundle_hash"],
                          "quote": item["content"], "unit": "million", "entity": "ACME", "period": str(year)} for value, year in ((100, 2024), (120, 2025))]
             value = {"calculations": [{"id": "growth", "operation": "growth_percent", "operands": operands, "criterion_ids": ["revenue"]}]}
         elif name == "AnalysisAssessment":

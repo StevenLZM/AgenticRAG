@@ -29,7 +29,12 @@ async def main():
                 await store.consume_budget(claim, "queries")
                 if mode == "crash":
                     os._exit(17)
-                return candidate(claim.payload["task_key"], "revenue", ranked()).model_dump(mode="json")
+                from agentic_rag.runtime.models import RuntimeConfigSnapshot
+                snapshot = RuntimeConfigSnapshot.model_validate(claim.state["snapshot"])
+                key = claim.payload["task_key"]
+                criterion = claim.state["tasks"][key]["spec"]["criteria"][0]["id"]
+                batch = ranked().model_copy(update={"snapshot_id": snapshot.snapshot_id})
+                return candidate(key, criterion, batch).model_dump(mode="json")
             await AgentWorker(store, execute, worker_id=str(os.getpid()), role="retrieval").run_one(value)
     finally:
         await engine.dispose()

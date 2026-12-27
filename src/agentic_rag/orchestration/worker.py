@@ -83,22 +83,31 @@ class AgentWorker:
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         streams = tuple(dict.fromkeys(WORK_STREAMS[s] for s in self.stages))
+        loop = asyncio.get_running_loop()
+        next_scan, delay = 0.0, 0.5
         while not stop_event.is_set():
             did_work = False
             if self.broker is not None:
                 try:
                     for stream in streams:
                         messages = [*await self.broker.reclaim(stream, GROUP, self.worker_id, self.lease_seconds * 2000),
-                                    *await self.broker.consume(stream, GROUP, self.worker_id, 1)]
+                                    *await self.broker.consume(stream, GROUP, self.worker_id, None)]
                         for message in messages:
                             did_work = await self.run_one(message.aggregate_id) or did_work
                             # SQL owns recovery for BUSY, duplicate and lost leases.
                             await self.broker.ack(stream, GROUP, message.id)
                 except (RedisError, OSError, ConnectionError, TimeoutError):
                     log.warning("Stage notification transport unavailable; SQL reconciliation remains active")
-            did_work = await self.run_one() or did_work
-            if not did_work:
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=0.5)
-                except TimeoutError:
-                    pass
+            # Drain ready SQL work immediately after a handoff. Short notification
+            # polls must not multiply full SQL scans during a lull or Redis outage.
+            if did_work or loop.time() >= next_scan:
+                did_work = await self.run_one() or did_work
+                next_scan = 0.0 if did_work else loop.time() + 0.5
+            if did_work:
+                delay = 0.05
+                continue
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            except TimeoutError:
+                pass
+            delay = min(0.5, delay * 2)

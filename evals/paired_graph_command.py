@@ -132,7 +132,10 @@ async def run(args):
     cases = select_graph_cases(source, all_cases)
     implementation = implementation_fingerprint()
     versions = {name: importlib.metadata.version(name) for name in ("ragas", "langgraph", "openai", "sentence-transformers", "torch")}
-    settings = Settings(_env_file=args.settings_file, artifact_root=args.artifact_root, elasticsearch_url=args.es_url)
+    # This legacy experiment directly invokes QueryGraph under both lexical
+    # settings. Its snapshot must not inherit the production Supervisor.
+    settings = Settings(_env_file=args.settings_file, artifact_root=args.artifact_root,
+                        elasticsearch_url=args.es_url, supervisor_enabled=False)
     if settings.lexical_analysis != "ik":
         raise ValueError("IK production adapter required")
     base = build_query_snapshot(settings)

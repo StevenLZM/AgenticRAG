@@ -270,10 +270,19 @@ def model_evidence_manifest(
 class _Candidate:
     parent: ParentEvidence
     locator: str
-    target_ids: tuple[str, ...]
+    target_children: dict[str, frozenset[str]]
     is_direct_single_document: bool
     batch_position: int
     parent_position: int
+
+    @property
+    def target_ids(self) -> tuple[str, ...]:
+        return tuple(self.target_children)
+
+    def retained_targets(self, children: set[str]) -> tuple[str, ...]:
+        return tuple(
+            target for target, hits in self.target_children.items() if hits & children
+        )
 
 
 class EvidenceBuilder:
@@ -408,11 +417,12 @@ class EvidenceBuilder:
     def _build_contextual(
         self, batches, targets, scope, snapshot, capacity, rank, balance
     ):
+        from agentic_rag.ingestion.chunker import AstLocator
         from agentic_rag.retrieval.context_evidence import (
             EvidenceRequirementResolver,
             ContextSourceHydrator,
+            parent_support_range,
         )
-        import json
 
         requirements = {}
         sources = {}
@@ -522,22 +532,37 @@ class EvidenceBuilder:
                 continue
             item = self._item(candidate)
             parent_content = candidate.parent.content
-            same, outside = [], []
-            for source in needed:
-                ref = source.source_ref
-                covered = False
-                if candidate.parent.ast_locator and source.content in parent_content:
-                    locator = json.loads(candidate.parent.ast_locator)
-                    covered = any(
-                        span.get("block_id") == ref.block_id
-                        and span.get("canonical_path") == ref.canonical_path
-                        and span.get("char_from", -1)
-                        <= ref.char_from
-                        < ref.char_to
-                        <= span.get("char_to", -1)
-                        for span in locator.get("spans", [])
+            same, outside, support_ranges = [], [], []
+            try:
+                selected_ranges = _child_ranges(candidate.parent, contextual=True)
+                locator = (
+                    AstLocator.model_validate_json(candidate.parent.ast_locator)
+                    if needed and candidate.parent.ast_locator
+                    else None
+                )
+                for source in needed:
+                    ref = source.source_ref
+                    if (ref.user_id, ref.document_id, ref.document_version_id) != (
+                        scope.user_id,
+                        item.document_id,
+                        item.document_version_id,
+                    ):
+                        raise ValueError("support outside selected document version")
+                    bounds = (
+                        parent_support_range(
+                            locator, parent_content, ref, source.content
+                        )
+                        if locator
+                        else None
                     )
-                (same if covered else outside).append(source)
+                    if bounds is None:
+                        outside.append(source)
+                    else:
+                        same.append(source)
+                        support_ranges.append(bounds)
+            except ValueError:
+                gaps.update(r.id for r in required)
+                continue
             new_sources = [
                 source
                 for source in outside
@@ -579,23 +604,8 @@ class EvidenceBuilder:
                 remaining = {target.target_id for target in targets} - target_covered
                 used = len("\n".join(rendered))
                 group_capacity = used + (capacity - used) // max(1, len(remaining))
-            from agentic_rag.retrieval.context_evidence import parent_excerpt_range
-
-            try:
-                selected_ranges = (
-                    [
-                        parent_excerpt_range(
-                            candidate.parent.ast_locator, h.ast_locator, parent_content
-                        )
-                        for h in candidate.parent.child_hits
-                    ]
-                    if candidate.parent.ast_locator
-                    else [(0, len(parent_content), None, None)]
-                )
-            except ValueError:
-                gaps.update(r.id for r in required)
-                continue
-            anchor_offset = selected_ranges[0][0]
+            anchor = candidate.parent.child_hits[0]
+            anchor_offset = selected_ranges[anchor.child_id][0]
             fitted = self._fit(
                 envelope,
                 (*rendered, *extra_rendered),
@@ -603,19 +613,20 @@ class EvidenceBuilder:
                 candidate.parent.child_hits[0].content,
                 matching_child_offset=anchor_offset,
             )
-            crop_range = (
-                _crop_bounds(parent_content, len(fitted[0]), anchor_offset)
-                if fitted
-                else (0, 0)
+            if fitted is None:
+                gaps.update(r.id for r in required)
+                continue
+            crop_from, crop_to = _crop_bounds(
+                parent_content, len(fitted[0]), anchor_offset
             )
+            children = _retained_children(selected_ranges, crop_from, crop_to)
             if (
-                fitted is None
+                anchor.child_id not in children
+                or any(r.child_id not in children for r in required)
                 or any(
-                    not crop_range[0] <= start < end <= crop_range[1]
-                    for start, end, _, _ in selected_ranges
+                    not crop_from <= start < end <= crop_to
+                    for start, end in support_ranges
                 )
-                or any(h.content not in fitted[0] for h in candidate.parent.child_hits)
-                or any(s.content not in fitted[0] for s in same)
             ):
                 gaps.update(r.id for r in required)
                 continue
@@ -626,19 +637,20 @@ class EvidenceBuilder:
                     "content": fitted[0],
                     "content_hash": text_sha256(fitted[0]),
                     "parent_excerpt_length": len(fitted[0]),
+                    "covered_target_ids": candidate.retained_targets(children),
                     "source_child_ids": tuple(sorted(children)),
                     "context_refs": tuple(
                         dict.fromkeys(
                             h.context_ref
                             for h in candidate.parent.child_hits
-                            if h.context_ref
+                            if h.child_id in children and h.context_ref
                         )
                     ),
                     "build_fingerprint": next(
                         (
                             h.build_fingerprint
                             for h in candidate.parent.child_hits
-                            if h.build_fingerprint
+                            if h.child_id in children and h.build_fingerprint
                         ),
                         None,
                     ),
@@ -703,27 +715,16 @@ class EvidenceBuilder:
         capacity: int,
     ) -> tuple[EvidenceItem, str] | None:
         item = self._item(candidate)
-        verified_range = None
-        from agentic_rag.ingestion.chunker import AstLocator
-        from agentic_rag.retrieval.context_evidence import parent_excerpt_range
-
         try:
-            AstLocator.model_validate_json(candidate.parent.ast_locator or "")
+            ranges = _child_ranges(candidate.parent)
         except ValueError:
-            pass  # Historical opaque locators retain their existing packing path.
-        else:
-            try:
-                verified_range = parent_excerpt_range(
-                    candidate.parent.ast_locator,
-                    candidate.locator,
-                    candidate.parent.content,
-                )
-            except ValueError:
-                return None
+            return None
+        anchor = candidate.parent.child_hits[0]
+        anchor_offset = ranges[anchor.child_id][0] if ranges else None
         envelope = DataEnvelope(
             source_label=f"document:{item.document_id}",
             evidence_id=item.evidence_id,
-            content=candidate.parent.content if verified_range else item.content,
+            content=candidate.parent.content if ranges else item.content,
             heading_path=item.heading_path,
         )
         included = self._fit(
@@ -731,30 +732,33 @@ class EvidenceBuilder:
             rendered,
             capacity,
             candidate.parent.child_hits[0].content,
-            matching_child_offset=verified_range[0] if verified_range else None,
-            max_content_length=1200 if verified_range else None,
+            matching_child_offset=anchor_offset,
+            max_content_length=1200 if ranges else None,
         )
         if included is None:
             return None
         fitted_content, rendered_envelope = included
-        if verified_range:
-            crop_from, crop_to = _crop_bounds(
-                candidate.parent.content, len(fitted_content), verified_range[0]
+        if anchor_offset is not None:
+            retained = _retained_children(
+                ranges,
+                *_crop_bounds(
+                    candidate.parent.content, len(fitted_content), anchor_offset
+                ),
             )
-            if not crop_from <= verified_range[0] < verified_range[1] <= crop_to:
+            if anchor.child_id not in retained:
                 return None
-        # Coverage is provenance attached to the retrieval batch, not a text
-        # match inferred from untrusted document content.  Cropping may remove
-        # the human-readable target description while retaining usable source
-        # content, so preserve the server-owned IDs in that case.
-        retained_target_ids = (
-            item.covered_target_ids if _has_usable_content(fitted_content) else ()
-        )
+            retained_target_ids = candidate.retained_targets(retained)
+        else:
+            retained_target_ids = candidate.retained_targets(
+                _opaque_children(candidate.parent, fitted_content, item.ast_locator)
+            )
         return (
             item.model_copy(
                 update={
                     "content": fitted_content,
-                    "covered_target_ids": retained_target_ids,
+                    "covered_target_ids": retained_target_ids
+                    if _has_usable_content(fitted_content)
+                    else (),
                 }
             ),
             rendered_envelope,
@@ -785,7 +789,10 @@ class EvidenceBuilder:
                     _Candidate(
                         parent=parent,
                         locator=locator,
-                        target_ids=candidate_target_ids,
+                        target_children={
+                            target: frozenset(h.child_id for h in child_hits)
+                            for target in candidate_target_ids
+                        },
                         is_direct_single_document=(
                             len(batch.document_ids) == 1
                             and batch.document_ids[0] == parent.document_id
@@ -816,14 +823,24 @@ class EvidenceBuilder:
             else:
                 position = positions[key]
                 original = unique[position]
+                # Older checkpoints did not carry the repository content type.
+                # A fresh hydration may supply it, but cannot change it.
+                old_type, new_type = (
+                    original.parent.content_type,
+                    candidate.parent.content_type,
+                )
+                if old_type and new_type and old_type != new_type:
+                    raise ValueError("conflicting parent content type")
                 if (
                     original.parent.document_id,
                     original.parent.content,
                     original.parent.heading_path,
+                    original.parent.ast_locator,
                 ) != (
                     candidate.parent.document_id,
                     candidate.parent.content,
                     candidate.parent.heading_path,
+                    candidate.parent.ast_locator,
                 ):
                     raise ValueError("conflicting parent source identity")
                 children = {hit.child_id: hit for hit in original.parent.child_hits}
@@ -835,32 +852,28 @@ class EvidenceBuilder:
                     ):
                         raise ValueError("conflicting candidate search identity")
                     children[hit.child_id] = hit
+                target_children = original.target_children.copy()
+                for target, hits in candidate.target_children.items():
+                    target_children[target] = (
+                        target_children.get(target, frozenset()) | hits
+                    )
                 unique[position] = replace(
                     original,
                     parent=original.parent.model_copy(
-                        update={"child_hits": tuple(children.values())}
+                        update={
+                            "child_hits": tuple(children.values()),
+                            "content_type": old_type or new_type,
+                        }
                     ),
-                    target_ids=tuple(
-                        dict.fromkeys((*original.target_ids, *candidate.target_ids))
-                    ),
+                    target_children=target_children,
                 )
         return unique
 
     @staticmethod
     def _item(candidate: _Candidate) -> EvidenceItem:
         parent = candidate.parent
-        evidence_id = hashlib.sha256(
-            "\x1f".join(
-                (
-                    parent.parent_id,
-                    parent.document_id,
-                    parent.document_version_id,
-                    candidate.locator,
-                )
-            ).encode()
-        ).hexdigest()[:32]
         return EvidenceItem(
-            evidence_id=evidence_id,
+            evidence_id=evidence_id_for_locator(parent, candidate.locator),
             parent_id=parent.parent_id,
             document_id=parent.document_id,
             document_version_id=parent.document_version_id,
@@ -912,6 +925,92 @@ class EvidenceBuilder:
             else:
                 high = length - 1
         return best
+
+
+def evidence_id_for_locator(parent: ParentEvidence, locator: str) -> str:
+    """The stable identity of a Parent excerpt, including its anchor."""
+    fields = parent.parent_id, parent.document_id, parent.document_version_id, locator
+    return hashlib.sha256("\x1f".join(fields).encode()).hexdigest()[:32]
+
+
+def _child_ranges(
+    parent: ParentEvidence, *, contextual: bool = False
+) -> dict[str, tuple[int, int]]:
+    """Verify the search representation before assigning coverage to source ranges."""
+    from agentic_rag.retrieval.context_evidence import parent_excerpt_range
+
+    locator = parent.ast_locator
+    if not locator or not locator.lstrip().startswith("{"):
+        if any(h.ast_locator.lstrip().startswith("{") for h in parent.child_hits):
+            raise ValueError("structured Child requires original Parent coordinates")
+        # Historical opaque locators provide no coordinates. Preserve legacy
+        # packing, but contextual disclosure requires the entire original.
+        if not contextual:
+            return {}
+        if any(
+            (locator and h.ast_locator != locator) or h.content not in parent.content
+            for h in parent.child_hits
+        ):
+            raise ValueError("opaque Parent cannot verify the selected Child")
+        return {h.child_id: (0, len(parent.content)) for h in parent.child_hits}
+    return {
+        h.child_id: parent_excerpt_range(
+            locator,
+            h.ast_locator,
+            parent.content,
+            child_content=h.content,
+            content_type=parent.content_type,
+        )[:2]
+        for h in parent.child_hits
+    }
+
+
+def _retained_children(
+    ranges: dict[str, tuple[int, int]], crop_from: int, crop_to: int
+) -> set[str]:
+    return {
+        cid
+        for cid, (start, end) in ranges.items()
+        if crop_from <= start < end <= crop_to
+    }
+
+
+def _opaque_children(parent: ParentEvidence, excerpt: str, anchor: str) -> set[str]:
+    # Legacy crops have no trustworthy offsets to attribute secondary hits.
+    return {
+        hit.child_id
+        for hit in parent.child_hits
+        if excerpt == parent.content or hit.ast_locator == anchor
+    }
+
+
+def packed_child_ids(item: EvidenceItem, parent: ParentEvidence) -> tuple[str, ...]:
+    """Return only hits from this batch still represented by the final excerpt."""
+    if (
+        item.parent_id != parent.parent_id
+        or item.document_id != parent.document_id
+        or item.document_version_id != parent.document_version_id
+        or item.evidence_id != evidence_id_for_locator(parent, item.ast_locator)
+    ):
+        return ()
+    if item.schema_version == 2:
+        return tuple(
+            h.child_id for h in parent.child_hits if h.child_id in item.source_child_ids
+        )
+    ranges = _child_ranges(parent)
+    if not ranges:
+        opaque = _opaque_children(parent, item.content, item.ast_locator)
+        return tuple(h.child_id for h in parent.child_hits if h.child_id in opaque)
+    from agentic_rag.retrieval.context_evidence import parent_excerpt_range
+
+    assert parent.ast_locator
+    anchor = parent_excerpt_range(parent.ast_locator, item.ast_locator, parent.content)[
+        0
+    ]
+    retained = _retained_children(
+        ranges, *_crop_bounds(parent.content, len(item.content), anchor)
+    )
+    return tuple(cid for cid in ranges if cid in retained)
 
 
 def _valid_child_hits(parent: ParentEvidence, scope: UserScope) -> tuple[ChildHit, ...]:

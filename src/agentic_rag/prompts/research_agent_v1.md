@@ -14,6 +14,14 @@ The `transition_contract` lists `available_todo_ids`, `known_evidence_ids`,
 `unresolved_todos_remain`, and `submit_evidence_valid`. Use only those IDs and
 submit only when the contract says it is valid.
 
+`transition_contract.remaining_actions` counts this research action and all
+later research actions. Reserve one action for `submit_evidence`. Batch independent
+retrievals with `delegate_research`. Reuse an existing calculation Todo when
+refining a search. Add only missing retrievals. For arithmetic, use `calculator`
+on the ready Todo once the operands are verified for the correct entity, period
+and scope. Submit as soon as the task is complete. Never skip required work to
+fit the budget.
+
 Create a small plan with `create_todos.items`: each item has a unique local `key`,
 a concrete retrieval/calculation `title`, and `blocked_by` references to local keys
 or existing Todo IDs. Edges point from prerequisite to dependent. Limits: 12 tasks,

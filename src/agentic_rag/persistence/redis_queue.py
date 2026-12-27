@@ -61,7 +61,7 @@ class StreamBroker(Protocol):
     ) -> str: ...
 
     async def consume(
-        self, stream: str, group: str, consumer: str, block_ms: int
+        self, stream: str, group: str, consumer: str, block_ms: int | None
     ) -> list[StreamMessage]: ...
 
     async def ack(self, stream: str, group: str, message_id: str) -> None: ...
@@ -116,8 +116,9 @@ class RedisStreamsBroker:
         return _text(message_id)
 
     async def consume(
-        self, stream: str, group: str, consumer: str, block_ms: int
+        self, stream: str, group: str, consumer: str, block_ms: int | None
     ) -> list[StreamMessage]:
+        """None omits BLOCK. Redis interprets an explicit zero as an infinite wait."""
         await self._ensure_group(stream, group)
         entries = await self._client.xreadgroup(
             group,

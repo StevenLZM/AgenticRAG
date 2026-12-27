@@ -12,9 +12,9 @@ def test_legacy_snapshot_hash_stable_and_new_policy_is_explicit():
     assert restored.snapshot_id == SNAPSHOT.snapshot_id
 
 
-def test_composed_snapshot_enables_v2():
+def test_legacy_query_graph_snapshot_enables_routing_v2():
     from tests.unit.runtime.test_query_composition import _settings
-    snapshot = build_query_snapshot(_settings())
+    snapshot = build_query_snapshot(_settings(supervisor_enabled=False))
     assert snapshot.routing_policy_version == "routing-v2"
     assert "router_v2" in snapshot.prompt_hash_map
 

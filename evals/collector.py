@@ -1,19 +1,28 @@
 """Private, scoped runtime observation projection. Missing evidence is an error."""
-import sqlite3
 import asyncio
+from contextlib import closing
+import sqlite3
 from pathlib import Path
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from sqlalchemy import select
-from agentic_rag.persistence.repositories import agent_events, agent_runs
+from sqlalchemy.exc import SQLAlchemyError
 
+from agentic_rag.observability.metrics import verified_event_attributes
+from agentic_rag.orchestration import schema
+from agentic_rag.persistence.artifacts import LocalArtifactStore
+from agentic_rag.persistence.repositories import AgentEvent, agent_events, agent_runs
 from agentic_rag.retrieval.models import RetrievalObservation
 from agentic_rag.runtime.models import RuntimeConfigSnapshot
 from agentic_rag.query.public_answer import project_public_answer
+from evals.runtime_protocol import (
+    QUERY, SUPERVISOR_PROTOCOLS, MissingRunState, ProjectionPending, TraceProtocolError, protocol_for,
+)
+from evals.supervisor_trace import collect_supervisor_trace
 
 
 class RuntimeCollector:
-    """Read only explicitly scoped Run fields and its local checkpoint."""
+    """Select a private trace backend from the verified, isolated Run snapshot."""
 
     def __init__(self, engine, checkpoint_path: Path, artifact_root: Path | None = None):
         self.engine = engine
@@ -35,31 +44,69 @@ class RuntimeCollector:
         return project_verified_state(run, state, run_id=run_id, user_id=user_id,
                                        snapshot_id=snapshot_id, question=question)
 
-    async def collect_v2(self, *, run_id, user_id, snapshot_id, question):
+    async def preflight(self, protocol):
+        tables = [agent_runs, agent_events]
+        if protocol in SUPERVISOR_PROTOCOLS:
+            tables.extend([schema.runs, schema.results, schema.work_items, schema.chunks, schema.snapshots])
+        elif protocol != QUERY:
+            raise TraceProtocolError("unsupported trace source")
+        try:
+            async with self.engine.connect() as db:
+                for table in tables:
+                    await db.execute(select(table).limit(0))
+            if protocol == QUERY:
+                await asyncio.to_thread(check_checkpoint_schema, self.checkpoint_path)
+        except (SQLAlchemyError, sqlite3.Error, OSError) as exc:
+            raise TraceProtocolError(f"cannot read required {protocol.trace_source} evaluation storage") from exc
+
+    async def scoped_run(self, db, *, run_id, user_id, snapshot_id, question, thread_id=None):
+        expected = {"id": run_id, "user_id": user_id, "runtime_config_snapshot_id": snapshot_id, "question": question}
+        run = (await db.execute(select(agent_runs).filter_by(**expected))).mappings().one_or_none()
+        # Recheck exact equality even when the SQL collation is case-insensitive.
+        if (not run or any(run[key] != value for key, value in expected.items())
+                or not run["thread_id"].startswith("eval-v2-")
+                or (thread_id is not None and thread_id != run["thread_id"])
+                or run["checkpoint_thread_id"] != f"query:{user_id}:{run['thread_id']}"):
+            raise TraceProtocolError("isolated evaluation Run scope mismatch")
+        if run["error_code"] == "SOURCE_ACCESS_REVOKED":
+            raise TraceProtocolError("source access revoked")
+        snapshot = RuntimeConfigSnapshot.model_validate(run["runtime_config_snapshot"])
+        if (snapshot.snapshot_id != snapshot_id or not snapshot.evaluation
+                or snapshot.evaluation.memory_policy != "disabled"):
+            raise TraceProtocolError("evaluation snapshot or isolation mismatch")
+        return dict(run), snapshot
+
+    async def collect_v2(self, *, run_id, user_id, snapshot_id, question, thread_id=None):
         from evals.trace_v2 import project_case_trace
-        fields = ("id", "user_id", "runtime_config_snapshot_id", "question", "status", "answer", "route",
-                  "checkpoint_thread_id", "error_code", "created_at", "started_at", "finished_at")
-        async with self.engine.connect() as connection:
-            run = (await connection.execute(select(*(agent_runs.c[name] for name in fields)).where(
-                agent_runs.c.id == run_id, agent_runs.c.user_id == user_id,
-                agent_runs.c.runtime_config_snapshot_id == snapshot_id, agent_runs.c.question == question,
-            ))).mappings().one_or_none()
-        if run is None or not run["checkpoint_thread_id"].startswith(f"query:{user_id}:eval-v2-"):
-            raise ValueError("scoped isolated evaluation run unavailable")
-        state = await asyncio.to_thread(read_checkpoint, self.checkpoint_path, run["checkpoint_thread_id"])
-        trace = project_case_trace(dict(run), state, snapshot_id=snapshot_id)
-        trace["todo_history"] = await asyncio.to_thread(read_todo_history, self.checkpoint_path, run["checkpoint_thread_id"])
-        async with self.engine.connect() as connection:
-            events = (await connection.execute(select(agent_events).where(agent_events.c.run_id == run_id,
+
+        async with self.engine.connect() as db:
+            run, snapshot = await self.scoped_run(db, run_id=run_id, user_id=user_id, snapshot_id=snapshot_id,
+                                                  question=question, thread_id=thread_id)
+            protocol = protocol_for(snapshot)
+            if run["status"] not in {"completed", "failed", "cancelled"}:
+                raise ProjectionPending()
+            try:
+                if protocol in SUPERVISOR_PROTOCOLS:
+                    trace = await collect_supervisor_trace(db, run, snapshot)
+                else:
+                    key = run["checkpoint_thread_id"]
+                    state = await asyncio.to_thread(read_checkpoint, self.checkpoint_path, key)
+                    trace = project_case_trace(run, state, snapshot_id=snapshot_id)
+                    trace["todo_history"] = await asyncio.to_thread(read_todo_history, self.checkpoint_path, key, run)
+            except MissingRunState:
+                if run["status"] == "completed" or run["answer"] is not None:
+                    raise
+                trace = terminal_without_state(run, protocol)
+            events = (await db.execute(select(agent_events).where(agent_events.c.run_id == run_id,
                 agent_events.c.user_id == user_id, agent_events.c.runtime_config_snapshot_id == snapshot_id
             ).order_by(agent_events.c.id))).mappings().all()
         timeline, usage = [], []
-        from agentic_rag.persistence.artifacts import LocalArtifactStore
-        artifacts = LocalArtifactStore(self.artifact_root) if self.artifact_root else None
+        artifacts = LocalArtifactStore(self.artifact_root) if self.artifact_root and self.artifact_root.is_dir() else None
         for event in events:
-            attributes = {}
-            if artifacts and event["payload_ref"] and event["payload_ref"].startswith("artifact://observability/events/"):
-                attributes = artifacts.read_json(artifacts.describe(event["payload_ref"])).get("attributes", {})
+            if (event["run_id"], event["user_id"], event["runtime_config_snapshot_id"]) != (run_id, user_id, snapshot_id):
+                raise TraceProtocolError("event scope mismatch")
+            verified = verified_event_attributes(AgentEvent(**event), artifacts)
+            attributes = {k: verified[k] for k in EVENT_FIELDS if k in verified}
             timeline.append({"event_type": event["event_type"], "node_name": event["node_name"],
                              "created_at": event["created_at"].isoformat(), "attributes": attributes})
             if event["event_type"] == "LLM_COMPLETED":
@@ -67,7 +114,7 @@ class RuntimeCollector:
         trace["timeline"] = timeline
         from evals.costs_v2 import provider_requests
         trace["provider_requests"] = provider_requests(timeline)
-        trace["model_operations"] = len(usage)
+        trace["model_operations"] = len(usage) if usage else None
         if usage and all(type(u.get("input_tokens")) is int and u["input_tokens"] > 0
                          and type(u.get("output_tokens")) is int and u["output_tokens"] >= 0 for u in usage):
             trace["provider_usage"] = {"status": "observed_partial",
@@ -83,17 +130,47 @@ class RuntimeCollector:
         return trace
 
 
-def read_todo_history(path: Path, thread_id: str):
-    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+def terminal_without_state(run, protocol):
+    """A Run can fail or be cancelled before its first private checkpoint."""
+    return {"schema_version": 2, "run_id": run["id"], "user_id": run["user_id"], "question": run["question"],
+            "runtime_config_snapshot_id": run["runtime_config_snapshot_id"], "memory_policy": "disabled",
+            "execution_version": protocol.execution_version, "answer_protocol_version": protocol.answer_protocol_version,
+            "route": run["route"], "runtime_route": run["route"], "run_status": run["status"],
+            "terminal_status": run["status"], "outcome": run["error_code"] or run["status"],
+            "answer": "", "public_answer": None, "cited_evidence_ids": [], "quality_status": None, "answer_mode": None,
+            "answer_origin": "terminal_status", "context_items": None, "context_source": None, "rendered_context": None,
+            "research_rounds": None, "retrieval_rounds": [], "retrieval_calls": None, "actions": None,
+            "provider_usage": {"status": "unknown", "input_tokens": None, "output_tokens": None, "cost": None},
+            "ttft_seconds": None, "total_seconds": None}
+
+
+EVENT_FIELDS = (
+    "provider_request_id", "requested_model", "actual_model", "operation", "input_tokens", "output_tokens",
+    "cached_input_tokens", "attempts", "invocation_id", "latency_ms", "queue_wait_seconds", "node_latency_seconds",
+    "run_latency_seconds", "retrieval_rounds", "candidate_count", "error_class", "termination_reason",
+)
+
+
+def check_checkpoint_schema(path: Path):
+    with closing(sqlite3.connect(path.expanduser().resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("SELECT thread_id,checkpoint_ns,checkpoint_id,type,checkpoint FROM checkpoints LIMIT 0")
+
+
+def read_todo_history(path: Path, thread_id: str, run):
+    connection = sqlite3.connect(path.expanduser().resolve().as_uri() + "?mode=ro", uri=True)
     try:
         rows = connection.execute("SELECT type,checkpoint FROM checkpoints WHERE thread_id=? AND checkpoint_ns='' "
                                   "ORDER BY checkpoint_id DESC LIMIT 200", (thread_id,)).fetchall()
-        history = []
+        history: list[dict] = []
         for kind, payload in reversed(rows):
             if len(payload) > 20_000_000:
                 raise ValueError("checkpoint oversized")
             state = JsonPlusSerializer(pickle_fallback=False).loads_typed((kind, payload)).get("channel_values", {})
             todos = state.get("research", {}).get("todos", [])
+            if todos and (state.get("run_id") != run["id"] or state.get("scope", {}).get("user_id") != run["user_id"]
+                          or RuntimeConfigSnapshot.model_validate(state["runtime_config_snapshot"]).snapshot_id
+                          != run["runtime_config_snapshot_id"]):
+                raise TraceProtocolError("Todo checkpoint scope mismatch")
             if todos and (not history or history[-1]["todos"] != todos):
                 history.append({"research_round": state.get("research_attempt_count"), "todos": todos})
         return history
@@ -103,14 +180,16 @@ def read_todo_history(path: Path, thread_id: str):
 
 def read_checkpoint(path: Path, thread_id: str):
     """Read one local runtime checkpoint without creating/migrating its database."""
-    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    connection = sqlite3.connect(path.expanduser().resolve().as_uri() + "?mode=ro", uri=True)
     try:
         row = connection.execute(
             "SELECT type, checkpoint FROM checkpoints WHERE thread_id=? AND checkpoint_ns='' "
             "ORDER BY checkpoint_id DESC LIMIT 1", (thread_id,),
         ).fetchone()
-        if row is None or len(row[1]) > 20_000_000:
-            raise ValueError("checkpoint unavailable or oversized")
+        if row is None:
+            raise MissingRunState("checkpoint unavailable")
+        if len(row[1]) > 20_000_000:
+            raise ValueError("checkpoint oversized")
         checkpoint = JsonPlusSerializer(pickle_fallback=False).loads_typed((row[0], row[1]))
         state = checkpoint.get("channel_values")
         if not isinstance(state, dict):
@@ -139,7 +218,8 @@ def project_verified_state(run, state, *, run_id, user_id, snapshot_id, question
     else:
         answer["status"] = termination
     projected = project_public_answer(answer,
-        evidence_parent_ids=(list(dict.fromkeys(item["parent_id"] for item in state.get("evidence", [])))
+        evidence_parent_ids=(list(dict.fromkeys(item["parent_id"] for item in state.get("evidence", [])
+                                               if item.get("parent_id")))
                              if answer.get("audited") is True else []),
         route=route, runtime_config_snapshot_id=snapshot_id if termination == "completed" else None,
         require_audited=termination == "completed" and route != "chat")

@@ -63,6 +63,16 @@ async def test_broker_normalizes_decoded_and_byte_stream_fields(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("block_ms", [None, 0, 150])
+async def test_consume_preserves_nonblocking_indefinite_and_timed_reads(block_ms):
+    from unittest.mock import AsyncMock
+    client = FakeRedis({})
+    client.xreadgroup = AsyncMock(return_value=[])
+    await RedisStreamsBroker(cast(Redis, client)).consume("jobs", "workers", "reader", block_ms)
+    assert client.xreadgroup.await_args.kwargs["block"] == block_ms
+
+
+@pytest.mark.asyncio
 async def test_publish_uses_atomic_aggregate_deduplication() -> None:
     client = FakeRedis({})
     broker = RedisStreamsBroker(cast(Redis, client))

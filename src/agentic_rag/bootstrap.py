@@ -28,7 +28,7 @@ from agentic_rag.runtime.chat_sources import ChatSourceService
 from agentic_rag.runtime.query_phase_reader import QueryPhaseReader
 from agentic_rag.runtime.run_manager import RunManager, TransactionalRunRepository
 from agentic_rag.runtime.models import RuntimeConfigSnapshot
-from agentic_rag.runtime.query_composition import build_query_snapshot
+from agentic_rag.runtime.shared_composition import build_query_snapshot
 from agentic_rag.domain.models import UserScope
 from agentic_rag.memory.factory import (
     MemoryCompositionError,
@@ -213,7 +213,9 @@ def build_container(settings: Settings, *, business_profiles=None, business_dire
         run_manager=run_manager,
         chat_session_service=ChatSessionService(repositories.session_factory, run_manager),
         chat_source_service=ChatSourceService(repositories.session_factory, context_sources=context_sources, expected_snapshot=runtime_snapshot if settings.context_release_enabled else None),
-        query_phase_reader=QueryPhaseReader(repositories.session_factory),
+        query_phase_reader=QueryPhaseReader(
+            repositories.session_factory, supervisor_enabled=settings.supervisor_enabled,
+        ),
         event_repository=event_repository,
         memory_service=memory_service,
         context_sources=context_sources,

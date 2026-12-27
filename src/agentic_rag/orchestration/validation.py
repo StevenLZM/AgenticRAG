@@ -4,6 +4,12 @@ from collections.abc import Mapping
 
 from agentic_rag.orchestration.contracts import DispatchPlan, TaskSpec, content_hash
 
+RETRIEVAL_DEPENDENCY_GUIDANCE = (
+    "All retrieval tasks must use dependencies=[] even across groups. "
+    "For sequential lookups, dispatch only the first lookup, then replan after graded feedback. "
+    "Include any verified inputs explicitly in the next retrieval objective."
+)
+
 
 def task_fingerprint(task: TaskSpec) -> str:
     """Stable contract identity excludes fresh task/criterion IDs and budgets.
@@ -39,6 +45,8 @@ def validate_dispatch(plan: DispatchPlan, existing_tasks: Mapping[str, TaskSpec]
             for dependency in task.dependencies
         ):
             raise ValueError("analysis dependencies must name retrieval tasks; use one analysis task with all required retrieval inputs, not a chain of analysis tasks")
+        if task.agent_type == "analysis" and task.dependencies and "read_evidence" not in task.tools.allowed:
+            raise ValueError("analysis with retrieval dependencies requires read_evidence; include calculate for arithmetic")
     group_keys: set[str] = set()
     membership: dict[str, str] = {}
     for group in plan.groups:
@@ -83,4 +91,9 @@ def validate_dispatch(plan: DispatchPlan, existing_tasks: Mapping[str, TaskSpec]
     for group in plan.groups:
         members = {m.task_key for m in group.members}
         if any(ancestors[key] & members for key in members):
-            raise ValueError("same-group dependency creates a join barrier deadlock")
+            raise ValueError(f"same-group dependency creates a join barrier deadlock. {RETRIEVAL_DEPENDENCY_GUIDANCE}")
+    # Only analysis consumes versioned dependency results. Keep persisted specs
+    # readable, but reject new retrieval edges before reserving any work.
+    for task in plan.tasks:
+        if task.agent_type == "retrieval" and task.dependencies:
+            raise ValueError(f"Invalid retrieval task {task.key}. {RETRIEVAL_DEPENDENCY_GUIDANCE}")

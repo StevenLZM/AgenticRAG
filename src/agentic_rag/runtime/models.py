@@ -51,8 +51,10 @@ class RuntimeConfigSnapshot(BaseModel):
     graph_version: str
     prompt_version: str
     routing_policy_version: str | None = None
-    orchestration_version: Literal["supervisor-v1"] | None = None
-    answer_protocol_version: Literal["answer-v2"] | None = None
+    orchestration_version: Literal["supervisor-v1", "supervisor-v2"] | None = None
+    answer_protocol_version: Literal["answer-v2", "answer-v3"] | None = None
+    # Absent from legacy content hashes. New v2 Runs freeze their review limit.
+    supervisor_review_timeout_seconds: float | None = Field(default=None, gt=0, le=300)
     prompt_hashes: PromptHashes = ()
     main_model_id: str
     light_model_id: str

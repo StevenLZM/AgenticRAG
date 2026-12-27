@@ -19,6 +19,7 @@ from evals.gold_mapping import map_source_facts
 from evals.real_stack import isolated_environment
 from evals.report import atomic_write_text, build_summary
 from evals.run import EvalCaseResult
+from evals.runtime_protocol import require_checkpoint_runtime
 from evals.saved_report import load_frozen_inputs, verify_saved_evaluation
 from scripts.run_real_rag_evaluation import evaluate_cases
 
@@ -75,6 +76,7 @@ async def preflight(root, docs_dir, gold_path):
         response = await client.get(allocation["api_url"] + "/v1/runtime/summary")
         response.raise_for_status()
         runtime = response.json()
+        require_checkpoint_runtime(runtime)
         if runtime["index_generation"] != allocation["index_generation"]:
             raise ValueError("API index generation mismatch")
         response = await client.get(allocation["elasticsearch_url"])

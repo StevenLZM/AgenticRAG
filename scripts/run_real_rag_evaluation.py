@@ -16,6 +16,7 @@ from agentic_rag.persistence.repositories import parent_chunks
 from evals.gold_mapping import map_source_facts
 from evals.real_stack import isolated_environment
 from evals.report import atomic_write_text
+from evals.runtime_protocol import require_checkpoint_runtime
 from evals.upload import upload_document
 
 
@@ -95,6 +96,7 @@ async def evaluate_cases(root, allocation, environment, case_ids, *, output_dir=
         response = await probe.get(allocation["api_url"] + "/v1/runtime/summary")
         response.raise_for_status()
         runtime = response.json()
+    require_checkpoint_runtime(runtime)
     if runtime["index_generation"] != allocation["index_generation"]:
         raise ValueError("API index generation mismatch")
     if expected_snapshot and runtime["runtime_config_snapshot_id"] != expected_snapshot:

@@ -181,6 +181,7 @@ class EvidenceGrader:
             model_role="light",
             snapshot=snapshot,
             max_output_tokens=EVIDENCE_GRADER_MAX_OUTPUT_TOKENS,
+            thinking="disabled" if snapshot.light_model_id.startswith("deepseek-") else None,
             messages=(
                 {
                     "role": "system",
@@ -248,6 +249,7 @@ class FaithfulnessAuditor:
             model_role="light",
             snapshot=snapshot,
             max_output_tokens=FAITHFULNESS_AUDITOR_MAX_OUTPUT_TOKENS,
+            thinking="disabled" if snapshot.light_model_id.startswith("deepseek-") else None,
             messages=(
                 {"role": "system", "content": load_prompt("faithfulness_v1").content},
                 {

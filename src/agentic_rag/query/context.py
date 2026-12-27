@@ -66,6 +66,7 @@ class ContextBuilder:
             "packed_context": packed.get("rendered_context", ""),
             "grader_gaps": research.get("gaps", []),
             "transition_contract": {
+                "remaining_actions": max(0, snapshot.max_research_rounds - int(state.get("research_attempt_count", 0))),
                 "plan_required": plan_required,
                 "ready_todo_ids": available_todo_ids,
                 "available_todo_ids": available_todo_ids,

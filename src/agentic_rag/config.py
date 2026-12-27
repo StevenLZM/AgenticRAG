@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     deepseek_protocol: Literal["auto", "chat", "responses"] = "auto"
     qwen_embedding_base_url: str
     qwen_api_key: SecretStr | None = None
+    # Applies only to newly admitted Runs. Workers use the persisted snapshot.
+    supervisor_enabled: bool = True
+    supervisor_version: Literal["supervisor-v1", "supervisor-v2"] = "supervisor-v2"
+    supervisor_review_timeout_seconds: float = Field(default=15.0, gt=0, le=300)
     query_context_enabled: bool = False
     context_pipeline_enabled: bool = False
     context_release_enabled: bool = False
@@ -42,7 +46,13 @@ class Settings(BaseSettings):
     context_maintenance_issuer: str | None = None
     context_model_tokenizers: dict[str, str] = Field(default_factory=dict)
     expected_representation_version: Literal["context-v1"] | None = None
-    context_deployment_roles: tuple[str, ...] = ("api", "query", "ingestion", "rebuild")
+    context_deployment_roles: tuple[str, ...] = Field(
+        default_factory=lambda data: (
+            ("api", "coordinator", "all", "ingestion", "rebuild")
+            if data["supervisor_enabled"]
+            else ("api", "query", "ingestion", "rebuild")
+        )
+    )
     context_build: ContextBuildConfig = Field(default_factory=ContextBuildConfig)
     mem0_enabled: bool = True
     mem0_collection: str = "agent_memories_v1"
@@ -75,7 +85,6 @@ class Settings(BaseSettings):
     query_run_timeout_seconds: int = 300
     max_evidence_tokens: int = 12_000
     research_context_soft_limit_tokens: int = 16_000
-    supervisor_enabled: bool = False
     supervisor_tenant_model_limit: int = Field(default=4, ge=1, le=64)
     # This count belongs only to the legacy SQLite Query Worker.
     query_worker_count: Literal[1] = 1

@@ -18,9 +18,9 @@ def aggregate_parents(
 ) -> list[ParentEvidence]:
     """Group reranked children into a deterministic, bounded parent list.
 
-    Children retain input order. Parent ranking uses each parent's latest
-    available stage score (rerank, then RRF, then raw retrieval) and the best
-    matching child's position as its stable tie breaker.
+    Children retain input order. Paired scope and topic hits retain their
+    positions ahead of ordinary hits. Other parents use the latest available
+    stage score and the best matching child's position as a stable tie breaker.
     """
     if max_children_per_parent < 1:
         raise ValueError("max_children_per_parent must be positive")
@@ -33,7 +33,9 @@ def aggregate_parents(
         if selection is None:
             selection = _ParentSelection(best_hit=hit, first_position=position)
             selections[hit.parent_id] = selection
-        elif hit.ranking_score > selection.best_hit.ranking_score:
+        elif (hit.scope_priority, hit.ranking_score) > (
+            selection.best_hit.scope_priority, selection.best_hit.ranking_score
+        ):
             selection.best_hit = hit
             selection.best_position = position
 
@@ -43,7 +45,9 @@ def aggregate_parents(
     ordered = sorted(
         selections.values(),
         key=lambda selection: (
-            -selection.best_hit.ranking_score,
+            # Respect paired rerank positions without replacing raw model scores.
+            not selection.best_hit.scope_priority,
+            selection.best_position if selection.best_hit.scope_priority else -selection.best_hit.ranking_score,
             selection.best_position,
             selection.best_hit.parent_id,
         ),
@@ -117,6 +121,7 @@ class ParentFetcher:
                     document_version_id=evidence.document_version_id,
                     content=parent.content,
                     ast_locator=parent.ast_locator,
+                    content_type=parent.content_type,
                     child_hits=evidence.child_hits,
                     retrieval_score=evidence.retrieval_score,
                     rrf_score=evidence.rrf_score,
@@ -152,6 +157,8 @@ def _to_parent_evidence(parent: ParentChunk) -> ParentEvidence:
         document_id=parent.document_id,
         document_version_id=parent.document_version_id,
         content=parent.content,
+        content_type=parent.content_type,
+        ast_locator=parent.ast_locator,
         child_hits=(),
         retrieval_score=0.0,
         heading_path=parent.heading_path,

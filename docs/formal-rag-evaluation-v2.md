@@ -29,11 +29,27 @@
 
 恢复：`./scripts/eval_rag.sh --resume <已存在的输出目录>`。复用提交时的run_id，不重发已提交查询；已完成评分不重新调用。未知POST或评分响应保留running/failed账本，必须先对账，不能把删账本当正常恢复。
 
-恢复并非只读结果JSON：重新核对API、SQL、checkpoint、实际上下文、字段抽取和逐项裁判记录，任何缺失/变化会拒绝混用。已有结果缺查询账本时禁止重发查询。源码、provider配置、裁判、费率和输入均绑定指纹，改变后必须新建实验。
+恢复时重新核对 API、SQL、对应运行时的轨迹、实际上下文、字段抽取和逐项裁判记录。已有结果缺查询账本时禁止重发查询。源码、运行协议、评分策略、provider 配置、裁判、费率和输入均绑定指纹，改变后必须新建实验。
 
 若仅评估新裁判对历史回答的评分，使用`--replay-from <旧实验> --output-dir <新目录>`，可加`--pricing`。只复用旧run_id并实时核对，不重新执行旧查询，不补发旧实验未提交题目；后者列为pending。历史回放不代表新部署效果，不能参与新参数选择。
 
 若升级的仅是测评评分器，需要同时接续剩余题目，使用`--continue-from <旧实验> --output-dir <新目录>`：查询部署指纹、provider配置、session和检索预算必须完全一致，已有Run复用并重新评分，未提交题目才发起新查询。业务源码/模型/预算改变会拒绝该模式。与resume不同，它是有来源绑定的新评分实验，旧成绩不覆盖；不能把它当免费重评或新的系统查询基线。
+
+## 双运行时预检
+
+`--check` 和实际提交走同一套预检。评测程序核对服务端与本地的基础配置指纹、执行版本、回答协议、索引代际、评测开关及依赖状态，随后以只读方式检查目标存储。正式提交需要 MySQL、ES 和 Redis。评测端不会创建或迁移检查点库。预检不能证明在线 Worker 可用，也无法提前验证还未生成的回答内容。
+
+| 运行时 | 实验中的执行版本 / 回答协议 | 轨迹来源 | 证据与终态 |
+| --- | --- | --- | --- |
+| QueryGraph | `query-v2` / `answer-v1` | `query_checkpoint` | 核对 SQL Run 和 SQLite 最终检查点，读取实际打包证据、引用、Todo 变化和审计结果。旧 HTTP 协议省略版本或返回 null |
+| Supervisor v2（默认） | `supervisor-v2` / `answer-v3` | `supervisor_sql` | 核对主模型工具决策、调用回执、独立快检组、任务版本、验收、引用和流式终态。首阶段为 Supervisor。按阶段区分工作项、模型操作、实际请求与费用。 |
+| Supervisor v1 | `supervisor-v1` / `answer-v2` | `supervisor_sql` | 核对任务、结果、证据快照、最终冻结输入和流式事件。读取组版本、依赖、缺口、接纳情况及独立质量结论。无需 SQLite |
+
+`preflight.json` 和 `experiment.json` 记录 `execution_version`、`answer_protocol_version`、`trace_source` 和 `scoring_policy_version`。对比实验时每套部署各跑一次预检，保持语料、金标、题目、模型、评分策略和预算一致，使用独立输出目录。
+
+采集按 Run 保存的配置选择后端，逐项核对用户、隔离线程、问题、快照、HTTP 终态和公开答案。重放历史实验时，即使当前服务已切换运行时，也按原 Run 选择后端。若 HTTP 先看到 Supervisor 终态，评测程序会在查询时限内等待 SQL 同步。
+
+协议或证据不一致立即停止后续提交。连续两题遇到同类临时采集错误也会停止。查看 `failures.json` 中的 `failure_stage`、`run_id`、`query_status` 和 `trace_observed`，其余题标为 `pending`。修复环境后可用 `--resume` 核对已提交的 Run。
 
 ## 配置与隔离
 
@@ -47,6 +63,8 @@
 
 ## 看报告
 
+优先核对计划题数、已提交、已采集、整题有判定和确认通过五项计数。`new_submissions` 只算本次新提交且获得 Run ID 的题目。`reused_runs` 统计复用的 Run。`real_query_count` 包含通过末尾快照复核的重放轨迹。裁判失败和采集失败分开统计，保守通过率的分母始终是计划题数。
+
 - `report.md`：先看task_success、answer_correctness、factual_correctness P/R/F1、关键字段，再看阶段检索。
 - `report.json`：每项value/有效n/总n/缺失数、类型/公司/格式/路由分组、公司bootstrap、执行失败、全量保守通过率。
 - `failed_cases`表示未能形成有效逐题结果的测评采集异常；成功采集到的research_round_limit、空回答等仍在observed_cases中，答题失败须看outcomes/task_success。评分器自身失败见scoring_failures和各指标missing，不能仅凭failed_cases=0宣称系统全答对。
@@ -56,6 +74,11 @@
 - `--pricing`显式指定冻结费率，记录SDK每次模型/Embedding请求及缓存token；查询、裁判和总费用分别报告。示例费率是固定峰时人民币口径，适合配对比较，不代表实际账单（节假日/错峰/批量/优惠未自动推断），也不含本地rerank GPU、ES、MySQL资源成本。未知请求或未报价模型保持unknown。
 
 ## 口径和限制
+
+- `formal-task-v2.1` 分开记录运行终态、回答完成状态、质量审核和整题判定。完整及部分正文使用相同的金标和独立裁判。审核失败的正文保留诊断评分，整题记 0。审核不可用时，独立判对仍记为未知。运行失败、中断、空回答、澄清与受控故障回复跳过裁判，整题记 0。
+- 两套运行时都保留原公开答案。Supervisor 评分文本只移除已核验的内联引用标记。裁判使用最终证据的有序文本，Supervisor 采用冻结输入中的证据，按与 QueryGraph 相同的格式渲染。候选排名不能替代最终上下文。
+- 按实际检索调用独立统计 dense、BM25、RRF、rerank 和 Parent。重复使用同一批检索结果只计一次。旧 Supervisor 记录缺少 Parent 回填观测时，该阶段记为未知。降级、回退和无命中分别记录。
+- 总耗时按创建到 SQL 终态计。Supervisor 首字耗时取首个有效正文增量，工作项耗时含排队和重试。QueryGraph 没有等价的流式首字事件，保持未知。费用只使用可对账的 SDK 请求与冻结费率，缺失用量会降低覆盖率。
 
 - 每个事实的充分证据组合内AND、组合间OR；多跳必须满足全部事实。MRR高不等于整题完成。
 - Child和Parent分别评分；最终上下文还验证实际文本，不能因为Parent ID出现就宣称被裁掉的事实存在。

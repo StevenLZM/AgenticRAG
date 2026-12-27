@@ -146,7 +146,7 @@ def cited_ids(answer: PublicAnswer | PublicSupervisorAnswer | None) -> tuple[str
 
 
 def build_answer_sources(
-    answer: PublicAnswer, packed: PackedEvidence, *, run_id: str, snapshot_id: str
+    answer: PublicAnswer | PublicSupervisorAnswer, packed: PackedEvidence, *, run_id: str, snapshot_id: str
 ) -> AnswerSources | None:
     ids = cited_ids(answer)
     if not ids:

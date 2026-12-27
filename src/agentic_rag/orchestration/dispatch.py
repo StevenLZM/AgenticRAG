@@ -35,6 +35,10 @@ async def enqueue_task(db: AsyncSession, run: dict[str, Any], key: str) -> str |
     }
     work_id = await enqueue(db, run["id"], task["spec"]["agent_type"],
                             f"task:{key}:{task['revision']}:{task['input_version']}:{task['round_id']}", payload)
+    if task["spec"]["agent_type"] == "analysis":
+        # Dependencies may already be accepted on first dispatch. A failed
+        # analysis still needs their exact versions for a same-input retry.
+        task["dependency_results"] = payload["dependency_results"]
     task["state"] = "ready"
     return work_id
 
@@ -71,7 +75,7 @@ async def submit_plan_locked(db: AsyncSession, run: dict[str, Any], decision_id:
     prior_members = {m["task_key"] for g in data["groups"].values() for m in g["spec"]["members"]}
     if any(m.task_key in prior_members for g in plan.groups for m in g.members):
         raise ValueError("existing group members require continuation, not reassignment")
-    if any(g.retained_fast_criteria for g in plan.groups) and not data["groups"].get("fast", {}).get("snapshot_id"):
+    if any(g.retained_fast_criteria for g in plan.groups) and not data["groups"].get(data.get("active_fast", "fast"), {}).get("snapshot_id"):
         raise ValueError("no fast evidence snapshot is available for reuse")
     if any(group.key in data["groups"] for group in plan.groups):
         raise ValueError("existing group requires an explicit new version")
@@ -153,7 +157,7 @@ async def collect_locked(db: AsyncSession, run: dict[str, Any], group_key: str) 
     retained = group["spec"].get("retained_fast_criteria", [])
     if retained:
         baseline = (await db.execute(select(schema.snapshots.c.data).where(
-            schema.snapshots.c.id == run["data"]["groups"]["fast"]["snapshot_id"],
+            schema.snapshots.c.id == run["data"]["groups"][run["data"].get("active_fast", "fast")]["snapshot_id"],
         ))).scalar_one()
         members.extend({**member, "criterion_ids": retained} for member in baseline["members"])
     frozen = {

@@ -21,6 +21,8 @@ class RuntimeSummaryResponse(BaseModel):
     runtime_config_snapshot_id: str
     app_version: str
     graph_version: str
+    orchestration_version: str | None = None
+    answer_protocol_version: str | None = None
     main_model_id: str
     light_model_id: str
     deepseek_protocol: Literal["auto", "chat", "responses"]
@@ -53,7 +55,7 @@ def _runtime_snapshot(request: Request) -> RuntimeConfigSnapshot:
     )
 
 
-@runtime_summary_router.get("/runtime/summary", response_model=RuntimeSummaryResponse)
+@runtime_summary_router.get("/runtime/summary", response_model=RuntimeSummaryResponse, response_model_exclude_none=True)
 async def runtime_summary(request: Request) -> RuntimeSummaryResponse:
     """Return allowlisted snapshot metadata and current dependency availability."""
     snapshot = _runtime_snapshot(request)
@@ -65,6 +67,8 @@ async def runtime_summary(request: Request) -> RuntimeSummaryResponse:
         runtime_config_snapshot_id=snapshot.snapshot_id,
         app_version=snapshot.app_version,
         graph_version=snapshot.graph_version,
+        orchestration_version=snapshot.orchestration_version,
+        answer_protocol_version=snapshot.answer_protocol_version,
         main_model_id=snapshot.main_model_id,
         light_model_id=snapshot.light_model_id,
         deepseek_protocol=snapshot.deepseek_protocol,

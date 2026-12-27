@@ -16,6 +16,7 @@ from agentic_rag.retrieval.query_context import business_kwargs
 from agentic_rag.query.state import business_from_state, QueryState, question_from_state, scope_from_state, snapshot_from_state
 from agentic_rag.retrieval.graph import RetrievalService, RetrievalUnavailable
 from agentic_rag.retrieval.models import RetrievalRequest
+from agentic_rag.retrieval.query_compiler import preserve_company
 from agentic_rag.models.schemas import RouteAssessment
 from agentic_rag.query.audit import EvidenceGradingUnavailable
 from agentic_rag.query.phases import PhaseReporter, report_safely
@@ -65,7 +66,10 @@ async def run_fast_rag(
     scope = scope_from_state(state)
     snapshot = snapshot_from_state(state)
     question = reasoning_question(state) if dependencies.capabilities is not None else question_from_state(state)
-    request = RetrievalRequest(query=route.normalized_query)
+    query = route.normalized_query
+    if not business_from_state(state):
+        query = preserve_company(query, question_from_state(state))
+    request = RetrievalRequest(query=query)
     await report_safely(report_phase, "retrieving")
     try:
         if dependencies.tool_runtime is None:
@@ -73,7 +77,7 @@ async def run_fast_rag(
         else:
             from agentic_rag.query.tool_loop import tool_context
             from agentic_rag.retrieval.models import EvidenceBatch
-            result = await dependencies.tool_runtime.call("local.knowledge_search", {"query": route.normalized_query},
+            result = await dependencies.tool_runtime.call("local.knowledge_search", {"query": query},
                 tool_context(state), call_id=f"fast:{state['run_id']}:retrieve")
             if result.status != "success":
                 raise ConnectionError("knowledge tool unavailable")

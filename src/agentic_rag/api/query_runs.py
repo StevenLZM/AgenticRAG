@@ -20,7 +20,7 @@ from agentic_rag.observability.logging import sanitize_attributes, sanitize_summ
 from agentic_rag.persistence.repositories import ActiveRunConflict, AgentEvent, QueryRun
 from agentic_rag.query.phases import PHASES, QueryPhase
 from agentic_rag.query.public_answer import PublicAnswer, project_public_answer
-from agentic_rag.orchestration.streaming import PublicSupervisorAnswer
+from agentic_rag.orchestration.streaming import SUPERVISOR_ANSWER_PROTOCOLS, PublicSupervisorAnswer
 from agentic_rag.runtime.ids import new_id
 from agentic_rag.runtime.models import EvaluationMetadata
 
@@ -71,7 +71,7 @@ class QueryRunResponse(BaseModel):
             run.answer if run.status == RunStatus.COMPLETED else None,
             runtime_config_snapshot_id=run.runtime_config_snapshot_id,
         )
-        if run.runtime_config_snapshot.get("answer_protocol_version") == "answer-v2" and run.answer is not None:
+        if run.runtime_config_snapshot.get("answer_protocol_version") in SUPERVISOR_ANSWER_PROTOCOLS and run.answer is not None:
             answer = PublicSupervisorAnswer.model_validate(run.answer)
         return cls(
             answer_protocol_version=run.runtime_config_snapshot.get("answer_protocol_version"),
@@ -242,7 +242,7 @@ async def get_query_run(request: Request, run_id: str, response: Response) -> Qu
 @query_runs_router.post("/query-runs/{run_id}/cancel", response_model=QueryRunResponse)
 async def cancel_query_run(request: Request, run_id: str) -> QueryRunResponse:
     run = await _owned_run(request, run_id)
-    if run.runtime_config_snapshot.get("answer_protocol_version") == "answer-v2":
+    if run.runtime_config_snapshot.get("answer_protocol_version") in SUPERVISOR_ANSWER_PROTOCOLS:
         from agentic_rag.api.supervisor_stream import store_for
         try:
             await store_for(request).cancel(run_id, run.user_id)
@@ -265,7 +265,7 @@ async def query_run_events(
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
 ) -> StreamingResponse:
     owned = await _owned_run(request, run_id)
-    if owned.runtime_config_snapshot.get("answer_protocol_version") == "answer-v2":
+    if owned.runtime_config_snapshot.get("answer_protocol_version") in SUPERVISOR_ANSWER_PROTOCOLS:
         from agentic_rag.api.supervisor_stream import events
         return await events(request, run_id, last_event_id)
     start = _parse_cursor(last_event_id)

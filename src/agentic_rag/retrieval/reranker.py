@@ -8,6 +8,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from agentic_rag.retrieval.fusion import pair_scope_hits
 from agentic_rag.retrieval.models import ChildHit
 
 
@@ -299,7 +300,7 @@ class Reranker:
             )
         ]
         return RerankResult(
-            hits=ranked[:result_limit],
+            hits=pair_scope_hits(ranked)[:result_limit],
             degraded=False,
             model_version=self._model_version,
             window_counts=window_counts,

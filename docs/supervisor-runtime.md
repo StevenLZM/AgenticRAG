@@ -1,6 +1,55 @@
 # Supervisor / Retrieval / Analysis 运行说明
 
-更新：2026-10-31。代码已完成离线回归及隔离环境中的真实 MySQL、Qwen、DeepSeek、Elasticsearch、reranker 验证；新入口默认关闭。未迁移业务数据库或重启业务服务。详细证据与负例见[真实链路验收记录](supervisor-live-validation.md)。
+参见[优化复盘与五题评测记录](reviews/2026-12-27-supervisor-optimization.md)，了解从 QueryGraph 到 Supervisor v2 的设计取舍、故障案例与回归验证方法。
+
+## 默认运行时 Supervisor v2
+
+新建请求默认使用 `supervisor-v2` 和 `answer-v3`。API 把模型、工具指纹、协议和审核时限固定在 Run 快照中。Coordinator 在 SQL 写入第一项 `supervisor` 工作，主模型通过结构化 JSON 选择工具。新请求不创建 `route` 工作项，不加载 QueryGraph。结果中的 `route` 仅供观测。
+
+```mermaid
+flowchart TD
+    Q[本轮问题与授权会话历史] --> S[Supervisor 主模型]
+    S -->|chat| P[直接发布纯聊天]
+    S -->|fast_retrieval| F[授权检索与证据准备]
+    F --> G[轻量证据审核]
+    G -->|缺口或只观察| S
+    G -->|已授权收尾且证据充分| A[冻结输入并流式回答]
+    S -->|todo_write| T[版本化计划]
+    T -->|同批| W
+    S -->|spawn_agents| W[并行检索与依赖分析]
+    W --> V[轻量证据审核与分析复核]
+    V --> S
+    S -->|finish| A
+    A --> R[轻量忠实性审核与引用校验]
+```
+
+| 操作 | 执行与等待边界 |
+| --- | --- |
+| `chat` | 只发布主模型生成的纯聊天内容。无检索、二次改写或文档审核。澄清是独立终止操作。 |
+| `fast_retrieval` | 每次分配独立证据组，最多两次不同查询。默认 `observe`。单事实查询授权 `on_sufficient=finish` 后，证据充分且无分析义务时直接进入 Answer。不会把查数交给聊天。 |
+| `todo_write` | 服务端绑定决策快照的修订号，落库前复核输入哈希和修订号。与 `spawn_agents` 同批提交时从任务的 `depends_on` 补齐空的 `blocked_by`。显式依赖冲突、环或过期决策不能改写计划。 |
+| `spawn_agents` | 支持派发检索、依赖分析、计算模板与检索补差。只有分析执行失败、依赖未变且预算允许时，模型才能选择 `retry_analysis`，同输入最多重试一次。检索证据重用须由新任务复核。 |
+| `finish` | 完整回答受证据、计算与依赖版本约束。空的部分回答直接说明缺口，标为 `unavailable`。仅转换本轮用户提供的文本时使用 `user_input`，不背书事实。 |
+
+### 跨年度住宿报销差额
+
+对于主体明确、比较两年每人每晚住宿报销上限的绝对增量问题，计算模板从每个年度已审核的引用中分别读取金额和适用条款。每年两段原文须来自同一文档版本，适用主体、地点、人员类别、含税口径和计量单位须可比。当前解析器支持明确写出当年 1 月 1 日起执行、按人按晚计价的整数元标准。遇到缺失、歧义或不兼容的原文，返回证据缺口。其他指标、比例及复杂问法保留通用分析路径。
+
+执行器按问题指定的比较方向用 `SafeCalculator` 求差。SQL 接收时按绑定的审核结果重新构造计算和引用，之后仍须通过轻量分析复核和答案终审。回答需分别引用两年的金额与适用范围。同输入分析重试耗尽且已无其他待办或证据缺口时，协调器直接收尾。v2 的显式计算问题若缺少有效计算结果，在流式输出前返回未核验提示，不允许回答模型自行计算。
+
+默认主模型为 `deepseek-v4-pro`，证据审核、分析复核和最终忠实性审核统一使用 `AGENTIC_RAG_LIGHT_MODEL`，默认 `deepseek-v4-flash`。每个审核阶段的网关请求含重试与格式修复共享 `AGENTIC_RAG_SUPERVISOR_REVIEW_TIMEOUT_SECONDS`，默认 15 秒，且不超过全局剩余时限。排队和其他阶段另计。终审超时保留已输出的正文，标记未核验。简单查数在一次通过时共两次主模型和两次轻量模型调用，不含检索服务与离线评测裁判。
+
+SQL 仍负责租约、预算、Inbox、Outbox、结果和 SSE 重放。新旧版本按快照区分。每轮重新取证，明确的仅年份追问可从同会话上一条用户问题替换年份。工具化不要求重建索引或新增表，部署仍需已有的 Supervisor 及当前上下文迁移。
+
+旧索引上的单主体、单年制度查询，在授权父块回填后、证据打包前核对本轮问题与原文里的肯定适用条款。只处理单批、单目标且无显式文档选择或上下文计划的请求。按文档 ID 和版本关联范围段与条款，保留多个匹配版本。没有明确匹配或同一版有多条适用范围时交由原审核流程处理。绑定后的正文和适用范围须一起引用，打包丢失关键片段时视为证据不足。此步骤不改变召回 Top-K、权限或索引，也不提供通用的公司年度目录。
+
+启动命令见[本地运行手册](local-operations.md)。保留上一部署用于排空旧 Run。回切新请求可将 `AGENTIC_RAG_SUPERVISOR_VERSION` 改为 `supervisor-v1`，或显式设置 `AGENTIC_RAG_SUPERVISOR_ENABLED=false` 并运行旧 Query Worker。不要把旧 checkpoint 交给不同源码指纹的进程。新版四个工具尚未迁入旧图的外部 MCP、动态工具发现和 Mem0 自动召回与写回。依赖这些功能的环境应保留旧入口至等价验证结束。独立的记忆服务和历史存储不受此开关删除。
+
+可从 [工具定义](../src/agentic_rag/orchestration/supervisor_tools.py)、[事务派发](../src/agentic_rag/orchestration/tool_dispatch.py)、[回归用例](../tests/unit/orchestration/test_tool_supervisor.py) 和 [SQL 评测轨迹](../evals/supervisor_trace.py) 查验行为。
+
+## 旧版 Supervisor v1 和共享 SQL 基础设施
+
+以下为 v1 的历史设计和验收范围。旧版 `supervisor-v1` 使用 Router 和 `answer-v2`，需显式选择。旧版的[真实链路验收记录](supervisor-live-validation.md)覆盖 MySQL、Qwen、DeepSeek、Elasticsearch 与重排服务。
 
 设计依据：[设计文档](superpowers/specs/2026-10-30-supervisor-retrieval-analysis-design.md)。执行记录：[开发计划](superpowers/plans/2026-10-30-supervisor-runtime.md)。
 
@@ -30,7 +79,9 @@ flowchart TD
 - 检索计划按剩余查询数与剩余轮次限制本轮查询数量，避免首轮用尽补差额度；该上限同时进入模型 schema 和持久化预算校验。分析草稿的输出配额包含由执行器生成的计算 finding。
 - 数学计算仅在 Analysis 中执行，核对操作数原文、主体、期间、单位和来源；用户直接给出的数值绑定原始问题及哈希。分析结果还需独立接纳。新增资料会使旧输入分析失效，迟到的旧评分不能重新接纳它。
 - Analysis 的任务依赖只接受 Retrieval 任务，比较报告由一个 Analysis 汇总多路已接纳证据。当前不支持 Analysis 串接；派发时拒绝该合同并反馈 Supervisor，避免执行器收到不支持的结果类型后才失败。
-- 检索组固定成员、必需成员、收集截止时间和汇总版本。完整或超时汇总会产生不可变输入快照；迟到结果不修改已冻结快照。同组依赖造成的 join 死锁在派发前拒绝。
+- 每个 Retrieval 任务都必须使用 `dependencies=[]`，跨组也一样。需要先查主体、再查经营数据时，先派发主体查询，收到评分反馈后把已核实的主体写入下一轮检索目标。派发校验会整批拒绝不支持的依赖，不创建部分任务，也不预扣组评测预算。
+- 恢复旧计划时，仍在等待依赖的 Retrieval 任务会转为 `blocked`，并向 Supervisor 反馈一次。已接纳结果保留。重新规划时使用新的任务和组标识，不能原样续派旧依赖。
+- 检索组固定成员、必需成员、收集截止时间和汇总版本。完整或超时汇总会产生不可变输入快照。迟到结果不修改已冻结快照。
 - 冻结回答前限制最终证据和分析上下文。部分回答选择完整支持单元并注明遗漏，不截断原文后沿用完整覆盖结论。
 
 ## 模型额度
@@ -73,13 +124,13 @@ MySQL 保存执行事实；Redis Streams 只负责可重放通知。派发合同
 
 `AGENTIC_RAG_EMBEDDING_MODEL` 控制文档与查询向量；`AGENTIC_RAG_MEM0_EMBEDDING_MODEL` 只控制 Mem0。OpenAI 兼容 embedding 客户端需要服务商的兼容接口地址。模型名写入 SQL 版本、Manifest 和 ES mapping；新 Retrieval Worker 启动时只读校验模型、物理 generation 与 active alias 的对应关系，不修复或切换业务 alias。即便维度同为 1024，不同 embedding 模型也不能共用已有向量空间，切换模型需要独立 generation 与重建安排。配置不匹配的旧待发布版本保留给匹配的 Worker，不按损坏数据 quarantine。
 
-在项目 Python 环境和已配置的目标数据库上执行迁移：
+历史迁移 0009 引入 Supervisor 表。当前版本新部署应按本地手册升级到 head，已升级的库不要回退到 0009。
 
 ```sh
-python -m alembic upgrade 0009_supervisor_runtime
+python -m alembic upgrade head
 ```
 
-仅在 API 创建新 Run 时设置 `AGENTIC_RAG_SUPERVISOR_ENABLED=true`。其快照保存 `orchestration_version=supervisor-v1` 和 `answer_protocol_version=answer-v2`；已创建 Run 的版本不随开关改变。Worker 启动会检查新表是否存在。
+选择旧 Supervisor 时同时设置 `AGENTIC_RAG_SUPERVISOR_ENABLED=true` 和 `AGENTIC_RAG_SUPERVISOR_VERSION=supervisor-v1`。其快照保存 `orchestration_version=supervisor-v1` 和 `answer_protocol_version=answer-v2`；已创建 Run 的版本不随开关改变。Worker 启动会检查新表是否存在。
 
 开发环境可在两个终端分别运行：
 

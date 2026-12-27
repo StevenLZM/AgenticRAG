@@ -13,7 +13,7 @@ DEFAULT_KS = (1, 3, 5, 10, 20, 30, 50)
 def evidence_sets(case: GoldCaseV2, level: str):
     if level not in {"child", "parent"}:
         raise ValueError("level must be child or parent")
-    groups = {}
+    groups: dict[str, list[set[str]]] = {}
     for fact in case.required_evidence_groups_all_of:
         key = fact.equivalent_fact_id or fact.fact_id
         alternatives = fact.child_evidence_sets_any_of if level == "child" else [[p] for p in fact.parent_ids_any_of]
@@ -88,7 +88,7 @@ def score_context(case: GoldCaseV2, items: list[dict]) -> dict:
         ranked.append(item["parent_id"] if facts else f"__cropped_without_fact_{ordinal}")
     qrels = {p: 1 for g in case.required_evidence_groups_all_of for p in g.parent_ids_any_of}
     first = next((i for i, facts in enumerate(prefixes, 1) if facts), None)
-    metrics = {"mrr": 1 / first if first else 0.0}
+    metrics: dict[str, float | None] = {"mrr": 1 / first if first else 0.0}
     for k in DEFAULT_KS:
         facts = prefixes[min(k, len(prefixes)) - 1] if prefixes else set()
         metrics.update({f"fact_recall@{k}": len(facts) / len(required), f"complete_evidence@{k}": float(facts == required),
@@ -98,35 +98,50 @@ def score_context(case: GoldCaseV2, items: list[dict]) -> dict:
 
 
 def score_rounds(case: GoldCaseV2, rounds: list[dict], ks=DEFAULT_KS) -> dict:
-    result, unions, gains = [], {}, {}
-    statuses = defaultdict(Counter)
+    result = []
+    unions: dict[str, set[str]] = {}
+    gains: dict[str, list[int | None]] = {}
+    statuses: defaultdict[str, Counter[str]] = defaultdict(Counter)
     for batch in rounds:
         scored = {}
-        rankings = {**batch.get("stages", {}), "parent": batch.get("parent_ids", [])}
-        for name, ids in rankings.items():
+        rankings = {**(batch.get("stages") or {}), "parent": batch.get("parent_ids")}
+        for name in ("dense", "bm25", "rrf", "rerank", "parent"):
+            ids = rankings.get(name)
             level = "parent" if name == "parent" else "child"
-            scored[name] = score_retrieval_stage(case, ids, ks, level)
             status = batch.get("stage_status", {}).get(name, "available")
+            if ids is None:
+                if status in {"available", "degraded"}:
+                    status = "unknown"
+                ids = []
+            scored[name] = score_retrieval_stage(case, ids, ks, level)
             statuses[name][status] += 1
             scored[name]["execution_status"] = status
-            if status in {"failed", "fallback", "unknown"}:
+            # Keep the gain aligned to the real call ordinal, including calls
+            # that did not produce an independently scoreable ranking.
+            gains.setdefault(name, []).append(None)
+            if status not in {"available", "degraded"}:
                 scored[name]["status"] = status
+                scored[name]["ranked_count"] = None
                 scored[name]["metrics"] = {key: None for key in scored[name]["metrics"]}
-            if status in {"failed", "unknown"}:
                 continue
             before = covered_facts(case, unions.get(name, set()), level)
             unions.setdefault(name, set()).update(ids)
             after = covered_facts(case, unions[name], level)
-            gains.setdefault(name, []).append(len(after - before))
+            if not statuses[name]["unknown"] and not scored[name]["qrel_unmapped"]:
+                gains[name][-1] = len(after - before)
         result.append(scored)
-    union = {}
+    union: dict[str, dict[str, float | str | None]] = {}
     for name, ids in unions.items():
         groups = evidence_sets(case, "parent" if name == "parent" else "child")
         unmapped = sum(not alternatives for alternatives in groups.values())
         count = len(covered_facts(case, ids, "parent" if name == "parent" else "child"))
-        union[name] = {"fact_recall": None if unmapped else count / len(groups),
-                       "complete_evidence": None if unmapped else float(count == len(groups)),
+        # Missing observations cannot turn an incomplete observed subset into
+        # a confirmed miss. A complete set is proven even with missing calls.
+        incomplete = statuses[name]["unknown"] and count < len(groups)
+        union[name] = {"fact_recall": None if unmapped or incomplete else count / len(groups),
+                       "complete_evidence": None if unmapped or incomplete else float(count == len(groups)),
                        "qrel_unmapped": unmapped, "unique_chunks": len(ids)}
     for name in statuses.keys() - unions.keys():
-        union[name] = {"fact_recall": None, "complete_evidence": None, "status": "all_calls_failed"}
+        status = "all_calls_failed" if statuses[name]["failed"] == len(rounds) else "unobserved"
+        union[name] = {"fact_recall": None, "complete_evidence": None, "status": status}
     return {"rounds": result, "union": union, "new_fact_gain": gains, "stage_counts": dict(statuses), "ranking_scope": "per-retrieval"}

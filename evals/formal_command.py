@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from contextlib import ExitStack
+from dataclasses import asdict
 from datetime import datetime
 import hashlib
 import json
@@ -16,9 +17,9 @@ import httpx
 from agentic_rag.config import Settings
 from agentic_rag.persistence.mysql import create_mysql_engine
 from agentic_rag.runtime.models import EvaluationMetadata, RetrievalBudget
-from agentic_rag.runtime.query_composition import build_query_snapshot
+from agentic_rag.runtime.shared_composition import build_query_snapshot
 from evals.answer_fields import compare_fields, ExtractedFields, validate_extraction
-from evals.answer_judge import FormalRagasJudge, evaluate_task_success, formal_judge_config, answer_requests, AnswerVerdict
+from evals.answer_judge import FormalRagasJudge, formal_judge_config, answer_requests, AnswerVerdict
 from evals.collector import RuntimeCollector
 from evals.command import experiment
 from evals.corpus_snapshot import capture_live_snapshot, compare_live_snapshot, experiment_fingerprint, verify_originals
@@ -28,6 +29,11 @@ from evals.gold_answer_spec import load_gold_answer_specs, validate_spec_for_cas
 from evals.grounded_facts import GroundedFact, validate_grounded_facts
 from evals.grounded_judge import GroundedChecks, GroundedJudgeError, grounded_scores
 from evals.report import atomic_write_text
+from evals.runtime_protocol import (
+    QUERY, ProjectionPending, TraceCollectionError, TraceProtocolError, protocol_for,
+    verify_deployment, verify_final_response,
+)
+from evals.runtime_scoring import score_outcome, should_judge
 from evals.retrieval_metrics_v2 import score_context, score_rounds
 
 
@@ -126,12 +132,36 @@ async def durable_operation(path: Path, binding: str, operation, *, require_cach
     return record
 
 
+async def replay_snapshot(collector, source, path, cases, runtime):
+    """Use the original Run's protocol even if today's server executes a different graph."""
+    snapshot_id = source["runtime_config_snapshot_id"]
+    if runtime.snapshot_id == snapshot_id:
+        return runtime
+    for case in cases:
+        ledger = path / "queries" / (case.case_id + ".json")
+        if not ledger.exists():
+            continue
+        record = read_json(ledger)
+        expected = canonical_hash({"case": case.model_dump(mode="json"), "snapshot": snapshot_id})
+        if record.get("binding") != expected or not record.get("run_id") or not record.get("thread_id"):
+            raise TraceProtocolError("incomplete or mismatched replay ledger")
+        async with collector.engine.connect() as db:
+            _, snapshot = await collector.scoped_run(db, run_id=record["run_id"], user_id=case.user_id,
+                snapshot_id=snapshot_id, question=case.question, thread_id=record["thread_id"])
+        if snapshot.evaluation != runtime.evaluation:
+            raise TraceProtocolError("replay evaluation session or inputs changed")
+        return snapshot
+    raise TraceProtocolError("no scoped Run to identify the replay protocol")
+
+
 class FormalHttpClient:
-    def __init__(self, transport, collector, snapshot_id, evaluation, ledger, *, timeout=330, read_only=False):
+    def __init__(self, transport, collector, snapshot_id, evaluation, ledger, *, timeout=330, read_only=False, protocol=QUERY):
         self.transport, self.collector = transport, collector
         self.snapshot_id, self.evaluation = snapshot_id, evaluation
         self.ledger, self.timeout = Path(ledger), timeout
         self.read_only = read_only
+        self.protocol = protocol
+        self.new_submission_ids = set()
 
     async def query(self, case, *, require_existing=False):
         path = self.ledger / (case.case_id + ".json")
@@ -152,31 +182,64 @@ class FormalHttpClient:
             response = await self.transport.post("/v1/query-runs", json={"query": case.question,
                 "thread_id": record["thread_id"], "wait_seconds": 0, "evaluation": self.evaluation})
             response.raise_for_status()
-            run_id = response.json().get("run_id")
+            submitted = response.json()
+            run_id = submitted.get("run_id")
             if not isinstance(run_id, str) or not run_id.strip():
-                raise ValueError("query response omitted run_id")
+                raise TraceProtocolError("query response omitted run_id")
             record.update(run_id=run_id, status="submitted")
             write_json(path, record)
+            self.new_submission_ids.add(case.case_id)
+            if (submitted.get("thread_id") != record["thread_id"]
+                    or submitted.get("runtime_config_snapshot_id", self.snapshot_id) != self.snapshot_id):
+                raise TraceProtocolError("submitted Run scope mismatch")
+        if not (record.get("thread_id") or "").startswith("eval-v2-"):
+            raise TraceProtocolError("missing isolated evaluation thread")
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
-            response = await self.transport.get("/v1/query-runs/" + record["run_id"])
-            response.raise_for_status()
-            value = response.json()
-            if value.get("run_id") != record["run_id"] or value.get("runtime_config_snapshot_id") != self.snapshot_id:
-                raise ValueError("query run/snapshot mismatch")
-            if value.get("status") in {"completed", "failed", "cancelled"}:
+            try:
+                response = await self.transport.get("/v1/query-runs/" + record["run_id"])
+                if response.status_code in {401, 403, 404, 422}:
+                    raise TraceProtocolError("cannot access submitted Run")
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise TraceCollectionError("Run polling failed") from exc
+            try:
+                value = response.json()
+            except ValueError as exc:
+                raise TraceProtocolError("malformed Run response") from exc
+            if not isinstance(value, dict) or value.get("status") not in (
+                "queued", "running", "cancel_requested", "cancelled", "completed", "failed"
+            ):
+                raise TraceProtocolError("invalid Run status")
+            terminal = value.get("status") in {"completed", "failed", "cancelled"}
+            if value.get("run_id") == record["run_id"] and terminal:
                 record.update(status=value["status"])
                 write_json(path, record)
-                trace = await self.collector.collect_v2(run_id=record["run_id"], user_id=case.user_id,
-                    snapshot_id=self.snapshot_id, question=case.question)
-                # Compare the HTTP final answer with the scoped SQL/checkpoint.
-                if value.get("answer") != trace.get("public_answer"):
-                    from agentic_rag.query.public_answer import project_public_answer
-                    public = project_public_answer(value.get("answer"))
-                    if public is None or public.model_dump(mode="json") != trace.get("public_answer"):
-                        raise ValueError("HTTP/checkpoint final answer mismatch")
-                return trace
+            if (value.get("run_id") != record["run_id"] or value.get("thread_id") != record["thread_id"]
+                    or value.get("runtime_config_snapshot_id") != self.snapshot_id
+                    or value.get("question") != case.question or value.get("error_code") == "SOURCE_ACCESS_REVOKED"
+                    or value.get("answer_protocol_version") != self.protocol.wire_version):
+                raise TraceProtocolError("query identity, authorization or protocol mismatch")
+            if terminal:
+                try:
+                    trace = await self.collector.collect_v2(run_id=record["run_id"], user_id=case.user_id,
+                        snapshot_id=self.snapshot_id, question=case.question, thread_id=record["thread_id"])
+                    verify_final_response(value, trace, self.protocol)
+                    actual_contexts(trace)
+                    return trace
+                except ProjectionPending:
+                    # The Supervisor API can see an immutable terminal answer one
+                    # reconciliation tick before agent_runs. Poll again, never POST.
+                    pass
+                except TraceProtocolError:
+                    raise
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise TraceProtocolError("invalid runtime trace") from exc
+                except Exception as exc:
+                    raise TraceCollectionError("runtime trace read failed") from exc
             await asyncio.sleep(.5)
+        if record["status"] in {"completed", "failed", "cancelled"}:
+            raise TraceCollectionError("terminal projection timed out")
         record.update(status="poll_timeout")
         write_json(path, record)
         raise TimeoutError("poll timeout; retain run_id")
@@ -195,7 +258,8 @@ async def score_case(case, trace, judge, output, binding, *, require_cached=Fals
     verdict, ragas = None, {"metrics": {}, "metadata": judge.metadata_v2}
     grounded = {"status": "not_applicable"} if answer_spec is not None else None
     prefix = output / "judges" / case.case_id
-    if answer and trace["outcome"] in {"completed", "cannot_answer"}:
+    if should_judge(trace):
+        contexts = actual_contexts(trace)
         if answer_spec is not None and case.answerable:
             judge.operation_ref = case.case_id + ":grounded_extract"
             async def extract_grounded():
@@ -249,17 +313,12 @@ async def score_case(case, trace, judge, output, binding, *, require_cached=Fals
         # Existing failed/uncertain metrics are explicitly carried forward;
         # never automatically retry after unknown provider billing outcomes.
         ragas = await judge.evaluate_v2(question=case.question, answer=answer,
-            contexts=actual_contexts(trace),
+            contexts=contexts,
             reference_answer=case.reference_answer, answerable=case.answerable,
             completed=saved["metrics"], on_metric=persist)
-    success = evaluate_task_success(case, trace["outcome"], verdict, fields,
+    outcome_fields = score_outcome(case, trace, verdict, fields,
         grounded=grounded if answer_spec is not None and case.answerable else None)
-    if not answer:
-        success = {"status": "evaluated", "value": 0.0, "reason": "no_actual_answer"}
-    failure_class = ("system_failure" if not answer or trace["outcome"] not in {"completed", "cannot_answer"}
-        else "gold_issue" if success.get("reason") == "gold_insufficient_for_extra_claims"
-        else "judge_error" if success["value"] is None else "answer_incorrect" if success["value"] == 0 else None)
-    from evals.costs_v2 import price_requests
+    from evals.costs_v2 import price_requests, stage_usage
     provider = trace.get("provider_requests", {})
     query_cost = price_requests(provider.get("requests", []), pricing)
     if provider.get("status") != "available":
@@ -267,19 +326,20 @@ async def score_case(case, trace, judge, output, binding, *, require_cached=Fals
     return {"schema_version": 2, "case_id": case.case_id, "binding": binding,
             "run_id": trace["run_id"], "outcome": trace["outcome"], "route": trace["route"],
             "answer_origin": trace["answer_origin"], "answer": trace["answer"],
-            "terminal_status": trace.get("terminal_status"),
+            **outcome_fields,
             "context": context, "retrieval": rankings, "fields": fields, "verdict": verdict,
-            "ragas": ragas, "task_success": success, "total_seconds": trace.get("total_seconds"),
-            "grounded": grounded, "failure_class": failure_class,
+            "ragas": ragas, "total_seconds": trace.get("total_seconds"),
+            "grounded": grounded,
             "answer_spec_sha256": canonical_hash(answer_spec.model_dump(mode="json")) if answer_spec is not None else None,
             "eligible_for_tuning": False,
             "ttft_seconds": trace.get("ttft_seconds"), "provider_usage": trace.get("provider_usage"),
             "provider_requests": provider, "query_cost": query_cost,
+            "stage_usage": stage_usage(trace.get("timeline", []), pricing),
             "scoring_evidence_sha256": canonical_hash({str(p.relative_to(prefix)): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in sorted(prefix.glob("*.json"))}),
             "research_rounds": trace["research_rounds"], "retrieval_calls": trace["retrieval_calls"],
             "agent_metrics": agent_metrics(trace),
-            "review_status": case.review_status, "judging_provenance": "real_ragas_and_independent_llm"}
+            "review_status": case.review_status, "judging_provenance": "real_ragas_and_independent_llm" if should_judge(trace) else "not_applicable"}
 
 
 def implementation_hash():
@@ -345,23 +405,30 @@ async def run_formal(args):
             response = await transport.get("/v1/runtime/summary")
             response.raise_for_status()
             summary = response.json()
-            if summary["runtime_config_snapshot_id"] != base.snapshot_id:
-                raise ValueError("API/local runtime configuration drift; restart or use matching configuration")
-            if not summary.get("evaluation_requests_enabled"):
-                raise ValueError("formal API evaluation requests disabled; enable AGENTIC_RAG_ALLOW_EVALUATION_REQUESTS")
-            if any(summary["dependencies"].get(k) != "available" for k in ("mysql", "elasticsearch", "redis", "checkpoints")):
-                raise ValueError("formal dependencies unavailable")
+            read_only = bool(replay_path and not continuation)
+            verify_deployment(summary, base, submitting=not read_only)
+            collector = RuntimeCollector(engine, settings.query_checkpoint_path, settings.artifact_root)
+            target = await replay_snapshot(collector, source, replay_path, selected, runtime) if read_only else runtime
+            protocol = protocol_for(target)
+            runtime_fields = asdict(protocol)
+            for name in ("execution_version", "answer_protocol_version", "trace_source"):
+                if name in source and source[name] != runtime_fields[name]:
+                    raise TraceProtocolError("source experiment protocol mismatch")
+            if any(item.get("index_generation", target.index_generation) != target.index_generation
+                   for items in (snapshot.documents, snapshot.children) for item in items):
+                raise TraceProtocolError("evaluation snapshot and frozen corpus generation differ")
+            await collector.preflight(protocol)
             originals = await asyncio.to_thread(verify_originals, snapshot, cases)
             live = await capture_live_snapshot(snapshot, engine, settings.artifact_root)
-            preflight = {**compare_live_snapshot(snapshot, live, mode=mode), **originals}
+            preflight = {**compare_live_snapshot(snapshot, live, mode=mode), **originals, **runtime_fields}
             judge = FormalRagasJudge(formal_judge_config(settings))
             judge.max_requests = args.max_judge_requests
             fingerprint = experiment_fingerprint(gold_hash, snapshot.snapshot_id, base.snapshot_id, judge.fingerprint,
                 [c.case_id for c in selected], implementation_hash=implementation_hash(), budget=budget_dict,
                 live_fingerprint=preflight["live_fingerprint"], mode=mode, source=source or None,
-                answer_spec_sha256=spec_hash,
+                answer_spec_sha256=spec_hash, runtime_protocol=runtime_fields,
                 pricing_fingerprint=pricing.fingerprint if pricing else None)
-            binding = {"schema_version": 2, "dataset": str(dataset), "corpus_snapshot": str(corpus_path),
+            binding = {"schema_version": 2, **runtime_fields, "dataset": str(dataset), "corpus_snapshot": str(corpus_path),
                 "api_url": api_url, "split": split, "smoke": smoke, "limit": limit, "snapshot_mode": mode,
                 "case_ids_filter": case_filter, "case_ids": [c.case_id for c in selected],
                 "session_id": session, "gold_sha256": gold_hash, "corpus_snapshot_id": snapshot.snapshot_id,
@@ -375,6 +442,8 @@ async def run_formal(args):
                 "answer_spec_path": str(spec_path.resolve()) if spec_path else None, "answer_spec_sha256": spec_hash,
                 "implementation_hash": implementation_hash(),
                 "judge_fingerprint": judge.fingerprint, "retrieval_budget": budget_dict, "fingerprint": fingerprint}
+            if args.resume and previous != binding:
+                raise ValueError("experiment binding changed; start a new output directory")
             if args.check:
                 print(json.dumps({"preflight": preflight, "selected_cases": len(selected), "binding": binding,
                     "judge": judge.metadata_v2, "real_query_count": 0}, ensure_ascii=False), flush=True)
@@ -394,18 +463,30 @@ async def run_formal(args):
                 output.chmod(0o700)
                 judge.configure_requests(output, fingerprint)
                 write_json(output / "preflight.json", preflight)
-                collector = RuntimeCollector(engine, settings.query_checkpoint_path, settings.artifact_root)
                 client = FormalHttpClient(transport, collector, query_snapshot_id,
-                    evaluation.model_dump(mode="json"), output / "queries", timeout=args.query_timeout, read_only=bool(replay_path and not continuation))
+                    evaluation.model_dump(mode="json"), output / "queries", timeout=args.query_timeout, read_only=read_only, protocol=protocol)
                 rows, failures = [], {}
+                last_collection_error = None
+                stop_reason = None
                 started = time.monotonic()
                 print(f"[2/3] 真实正式API查询+独立Judge，共{len(selected)}题；{output}", flush=True)
                 for index, case in enumerate(selected, 1):
-                    if time.monotonic() - started > args.max_wall_seconds:
-                        failures[case.case_id] = {"status": "pending", "reason": "evaluation_wall_budget"}
+                    if time.monotonic() - started > args.max_wall_seconds and not stop_reason:
+                        stop_reason = "evaluation_wall_budget"
+                    if stop_reason:
+                        pending = {"status": "pending", "reason": stop_reason}
+                        for root in (output, replay_path):
+                            if root and (path := root / "queries" / (case.case_id + ".json")).exists():
+                                ledger = read_json(path)
+                                expected = canonical_hash({"case": case.model_dump(mode="json"), "snapshot": query_snapshot_id})
+                                if ledger.get("binding") == expected:
+                                    pending.update(run_id=ledger.get("run_id"), query_status=ledger.get("status"))
+                                break
+                        failures[case.case_id] = pending
                         continue
                     result_path, trace_path = output / "cases" / (case.case_id + ".json"), output / "traces" / (case.case_id + ".json")
                     per_case_binding = canonical_hash({"experiment": fingerprint, "case": case.model_dump(mode="json")})
+                    stage, observed = "query", False
                     try:
                         if replay_path and not import_query_ledger(replay_path / "queries", output / "queries", case, query_snapshot_id):
                             if any((replay_path / folder / (case.case_id + ".json")).exists() for folder in ("cases", "traces")) or (replay_path / "judges" / case.case_id).exists():
@@ -417,6 +498,8 @@ async def run_formal(args):
                         # API/SQL/checkpoint and the independently saved judges.
                         trace = await client.query(case, require_existing=(result_path.exists() or trace_path.exists()
                             or (output / "judges" / case.case_id).exists()))
+                        last_collection_error = None
+                        stage = "collection"
                         if trace_path.exists():
                             saved_trace = read_json(trace_path)
                             if saved_trace != {"binding": per_case_binding, "trace": trace}:
@@ -425,6 +508,7 @@ async def run_formal(args):
                             if result_path.exists():
                                 raise ValueError("cached case is missing trace evidence")
                             write_json(trace_path, {"binding": per_case_binding, "trace": trace})
+                        stage, observed = "judge", True
                         row = await score_case(case, trace, judge, output, per_case_binding, require_cached=result_path.exists(),
                             pricing=pricing, answer_spec=specs.get(case.case_id))
                         if result_path.exists():
@@ -436,17 +520,31 @@ async def run_formal(args):
                     except Exception as error:
                         path = output / "queries" / (case.case_id + ".json")
                         ledger = read_json(path) if path.exists() else {}
+                        if isinstance(error, TraceProtocolError) or stage == "collection":
+                            stage = "collection"
+                            stop_reason = "trace_protocol_mismatch"
+                        elif isinstance(error, TraceCollectionError):
+                            stage = "collection"
+                            cause = type(error.__cause__ or error).__name__
+                            if cause == last_collection_error:
+                                stop_reason = "repeated_collection_failure"
+                            last_collection_error = cause
+                        else:
+                            last_collection_error = None
                         failures[case.case_id] = {"status": "failed", "reason": type(error).__name__,
-                                                 "run_id": ledger.get("run_id"), "query_status": ledger.get("status")}
+                            "failure_stage": stage, "trace_observed": observed,
+                            "run_id": ledger.get("run_id"), "query_status": ledger.get("status")}
                     write_json(output / "failures.json", failures)
-                    write_formal_report(output, selected, rows, failures, binding, preflight, pricing=pricing)
+                    write_formal_report(output, selected, rows, failures, binding, preflight, pricing=pricing,
+                                        new_submission_ids=client.new_submission_ids)
                     print(f"[{index}/{len(selected)}] {case.case_id}: {rows[-1]['outcome'] if rows and rows[-1]['case_id'] == case.case_id else 'failed'}", flush=True)
                 print("[3/3] 复核全语料快照，生成评分覆盖率和最终报告…", flush=True)
                 after = compare_live_snapshot(snapshot, await capture_live_snapshot(snapshot, engine, settings.artifact_root), mode=mode)
                 if after["live_fingerprint"] != preflight["live_fingerprint"]:
                     raise ValueError("corpus drift during evaluation; scores cannot be verified")
                 write_json(output / "failures.json", failures)
-                final = write_formal_report(output, selected, rows, failures, binding, preflight, verified=True, pricing=pricing)
+                final = write_formal_report(output, selected, rows, failures, binding, preflight, verified=True,
+                                            pricing=pricing, new_submission_ids=client.new_submission_ids)
                 print(f"报告：{output / 'report.md'}\n续跑：./scripts/eval_rag.sh --resume {output}", flush=True)
                 return 0 if not failures and final["scoring_complete"] else 1
     finally:

@@ -71,7 +71,7 @@
       return false;
     if (previous?.status === "running" && turn.status === "queued")
       return false;
-    if (previous?.answer?.protocol_version === "answer-v2" && turn.answer?.protocol_version === "answer-v2" &&
+    if (["answer-v2", "answer-v3"].includes(previous?.answer?.protocol_version) && turn.answer?.protocol_version === previous.answer.protocol_version &&
         (turn.answer.epoch < previous.answer.epoch || (turn.answer.epoch === previous.answer.epoch && turn.answer.seq < previous.answer.seq))) return false;
     const merged = { ...previous, ...turn };
     if (isTerminal(merged)) merged.phase = null;

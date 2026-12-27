@@ -9,9 +9,10 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from agentic_rag.ingestion.assembler import CanonicalAst
 from agentic_rag.ingestion.chunker import (
+    ChunkingError,
     ParentChunk,
     apply_search_representation,
-    resolve_ast_locator,
+    verify_chunk_sources,
 )
 from agentic_rag.ingestion.contextualization.assembly import ContextAssembler
 from agentic_rag.ingestion.contextualization.gateway import (
@@ -167,6 +168,10 @@ class ContextualizationService:
                 claim.document_version_id,
             ):
                 raise SourceIntegrityError("parent identity mismatch")
+            try:
+                verify_chunk_sources(canonical, parent)
+            except ChunkingError as error:
+                raise SourceIntegrityError(str(error)) from error
             children = []
             for child in parent.children:
                 if (child.user_id, child.document_id, child.document_version_id) != (
@@ -180,10 +185,6 @@ class ContextualizationService:
                 if child.search_representation is not None:
                     raise SourceIntegrityError(
                         "context input must be original raw child"
-                    )
-                if resolve_ast_locator(canonical, child.ast_locator) != child.content:
-                    raise SourceIntegrityError(
-                        "child raw content differs from canonical source"
                     )
                 key = BuildKey(
                     user_id=claim.user_id,

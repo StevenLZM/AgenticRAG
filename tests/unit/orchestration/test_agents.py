@@ -292,3 +292,48 @@ async def test_user_operand_metadata_error_enters_reserved_schema_repair(store, 
     state = (await store.read_run("run-1"))["data"]
     assert state["budget"]["model_calls"]["used"] == 2
     assert state["budget"]["output_tokens"]["used"] == 1000
+
+
+async def test_evidence_grade_includes_original_scope_if_task_criteria_omit_company():
+    from agentic_rag.orchestration.agents import GroupGrader
+
+    value, _ = await inputs()
+    execution = Execution(value.grade.model_dump(mode="json"))
+    execution.question = "远航物流公司去年的营收是多少？"
+    await GroupGrader().grade(value.bundle, execution)
+    assert execution.calls[0][1]["question"] == execution.question
+
+
+async def test_analysis_repair_binds_explicit_year_comparison_and_source():
+    from copy import deepcopy
+    from agentic_rag.orchestration.agents import analysis_schema
+
+    source, ref = await inputs()
+    schema = analysis_schema(2, question="ACME 2025年相较2024年营收增加了多少？", inputs=[source])
+    operands = [{"value": value, "evidence_ref": ref, "bundle_hash": source.grade.bundle_hash,
+                 "quote": source.bundle.packed.items[0].content, "unit": "million", "entity": "ACME", "period": year}
+                for value, year in [(100, "2024"), (120, "2025")]]
+    request = {"id": "delta", "operation": "difference", "operands": operands, "criterion_ids": ["revenue"]}
+    assert schema.model_validate({"calculations": [request]}).calculations
+    invalid = deepcopy(request)
+    invalid["operands"].reverse()
+    with pytest.raises(ValidationError, match="baseline"):
+        schema.model_validate({"calculations": [invalid]})
+    # A decline can ask for the magnitude of the decrease.
+    analysis_schema(2, question="2025年相较2024年下降多少？", inputs=[source]).model_validate({"calculations": [invalid]})
+    for field in ("bundle_hash", "entity"):
+        invalid = deepcopy(request)
+        invalid["operands"][0][field] = "not-a-source"
+        with pytest.raises(ValidationError, match="operand"):
+            schema.model_validate({"calculations": [invalid]})
+
+
+async def test_analysis_view_keeps_quotes_and_references_without_repeating_audit_storage():
+    evidence, ref = await inputs()
+    view = evidence.for_model()
+    item = next(i for i in view["bundle"]["packed"]["items"] if i["evidence_id"] == ref)
+    assert item["content"] == evidence.bundle.packed.items[0].content
+    assert view["grade"]["bundle_hash"] == evidence.bundle.bundle_hash
+    assert "rendered_context" not in view["bundle"]["packed"]
+    assert "ast_locator" not in json.dumps(view)
+    assert evidence.bundle.packed.manifest[ref].ast_locator
