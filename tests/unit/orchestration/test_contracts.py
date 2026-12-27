@@ -86,7 +86,8 @@ def test_independent_retrieval_members_are_valid_and_missing_dependency_is_not()
     module = import_module("agentic_rag.orchestration.contracts")
     validate = import_module("agentic_rag.orchestration.validation").validate_dispatch
     plan = module.DispatchPlan.model_validate({
-        "tasks": [task_payload(), task_payload("r2")], "groups": [group_payload("r1", "r2")],
+        "tasks": [task_payload(), {**task_payload("r2"), "objective": "Verify reporting scope in the notes."}],
+        "groups": [group_payload("r1", "r2")],
     })
     validate(plan)
     bad = plan.model_copy(update={"tasks": (

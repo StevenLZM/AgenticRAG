@@ -1,5 +1,7 @@
 # AgenticRAG 优化复盘｜从检索命中到可核验的计算
 
+> 历史记录。以下专用模板及其测试请在 `5bb78ee` 查看。后续重构已移除这些路径，当前行为和配对结果见[自主决策报告](../supervisor-autonomy-refactor.md)。
+
 2026-12-26 至 12-27 · [逐题数据 CSV](2026-12-27-supervisor-five-cases.csv) · [运行手册](../supervisor-runtime.md) · [评测手册](../formal-rag-evaluation-v2.md)
 
 **S007 在最后两轮都答出 60 元，只有后一轮通过了计算复核。** 前一轮分析任务失败，回答模型自行算对了。后一轮执行器从两个年度的获准原文中取值、计算、落库复算，再交给轻量模型复核。端到端耗时从 37.40 秒降到 14.69 秒。
@@ -73,7 +75,7 @@ flowchart TD
 
 ### 3. 把缺少用户信息和模型输出错误分开处理
 
-- [旧 Router](../../src/agentic_rag/orchestration/supervisor.py) 曾把可以直接查证的问题退给用户。[scoped_lookup](../../src/agentic_rag/orchestration/lookup_constraints.py) 识别指定文件或单公司、单年份下的单项查询，数值和单位可以一起查。v1 在没有业务上下文且不涉及计算时修正误澄清或单位拆分。v2 在工具提交时检查不必要的澄清。
+- [旧 Router](../../src/agentic_rag/orchestration/supervisor.py) 曾把可以直接查证的问题退给用户。scoped_lookup（旧版 `lookup_constraints.py`） 识别指定文件或单公司、单年份下的单项查询，数值和单位可以一起查。v1 在没有业务上下文且不涉及计算时修正误澄清或单位拆分。v2 在工具提交时检查不必要的澄清。
 - [分析复核](../../src/agentic_rag/orchestration/analysis_assessment.py) 的 `_review_schema` 让服务端绑定本次结果的 `result_hash`，在网关仍能修复一次格式时就检查复核标准 ID、完整性和哈希。模型若明确指出证据不足，保留 `needs_input` 和具体缺口。程序不会把这类审核意见自动改成通过。
 
 ### 4. 让两套运行时可比较
@@ -109,7 +111,7 @@ flowchart TD
 
 ### S013 · 设备编号和任务依赖都要精确
 
-查询设备 `TEST-013-1` 的期末库存。[`_table_pairs`](../../src/agentic_rag/retrieval/adapters/elasticsearch.py) 保护完整编号行与范围信息。[`balance_row`](../../src/agentic_rag/orchestration/inventory.py) 从获准证据中按列名读取同一行的期初、采购、领用、期末及单位，核对同版台账范围和公式。列顺序允许变化，错行、重复行、单位不一致或期末值不符都不能直接交付。
+查询设备 `TEST-013-1` 的期末库存。[`_table_pairs`](../../src/agentic_rag/retrieval/adapters/elasticsearch.py) 保护完整编号行与范围信息。`balance_row`（旧版 `inventory.py`） 从获准证据中按列名读取同一行的期初、采购、领用、期末及单位，核对同版台账范围和公式。列顺序允许变化，错行、重复行、单位不一致或期末值不符都不能直接交付。
 
 早期修复使这道题从 16 次 LLM 请求降至 4 次。切换到初版 v2 后又出现两批无效计划。分析任务已经声明依赖，Todo 的阻塞列表却为空。统一依赖后，使用 `spawn_agents(operation=calculation)` 一次派发，算得 **24 + 6 − 4 = 26 台**。第二次 Supervisor 决策是 `finish`，不计为重复规划。
 
@@ -127,8 +129,8 @@ flowchart TD
 
 **最终执行过程**
 
-1. [比较计划](../../src/agentic_rag/orchestration/period_comparison.py) 解析“2026 年相较 2025 年”，确定基准年为 2025 年。若用户反向提问，减数和被减数随之改变。
-2. [年度取值](../../src/agentic_rag/orchestration/policy_difference.py) 从每个 `period-年份` 的 `grade.coverage` 中读取 `supported` 引用。每年的金额段和范围段按文档 ID 与版本绑定，跨年核对公司、武汉办公点、正式员工、每人每晚、含税口径。候选上的 `covered_target_ids` 只说明检索目标。
+1. 比较计划（旧版 `period_comparison.py`） 解析“2026 年相较 2025 年”，确定基准年为 2025 年。若用户反向提问，减数和被减数随之改变。
+2. 年度取值（旧版 `policy_difference.py`） 从每个 `period-年份` 的 `grade.coverage` 中读取 `supported` 引用。每年的金额段和范围段按文档 ID 与版本绑定，跨年核对公司、武汉办公点、正式员工、每人每晚、含税口径。候选上的 `covered_target_ids` 只说明检索目标。
 3. [执行器](../../src/agentic_rag/orchestration/agents.py) 的 `policy_analysis` 将原文、证据 ID、证据包哈希与操作数绑定，交给 `SafeCalculator` 执行 **530 − 470 = 60 元**。证据缺失或不兼容时生成缺口。
 4. [SQL 接收与分析复核](../../src/agentic_rag/orchestration/analysis_assessment.py) 根据获准输入重新构造报告，拒绝空计算、换运算、年份冒充金额、顺序颠倒或漏掉范围。Flash 再确认归属和语义可比性。最终答案分别引用两年金额及范围，共 4 条。
 5. [重试资格](../../src/agentic_rag/orchestration/supervisor_tools.py) 同时用于模型可见操作和派发校验。仅允许失败的分析在相同有效输入、预算允许时重试一次。已无其他可推进工作时，[协调器](../../src/agentic_rag/orchestration/coordinator.py) 结束循环。仍有缺口或输入已变化时保留补证机会。
@@ -191,7 +193,7 @@ flowchart TD
 
 ## 五、公司与年度检索的能力边界
 
-**已有能力。** [查询约束](../../src/agentic_rag/orchestration/lookup_constraints.py) 的 `bound_query` 防止改写丢掉年份、编号、公司和年报要求。`resolve_followup` 只对明确的纯年份追问做窄范围替换。例如上一条未截断的用户问题是“甲公司 2024 年年报披露的营业收入是多少？”，追问“那 2023 年呢？”可改写为同口径的 2023 年问题并重新取证。上一问含多个年份、其他数字或多个公司时不能依赖这条规则。S004 的制度条款配对也不能保证年报文件筛选正确。
+**已有能力。** 查询约束（旧版 `lookup_constraints.py`） 的 `bound_query` 防止改写丢掉年份、编号、公司和年报要求。`resolve_followup` 只对明确的纯年份追问做窄范围替换。例如上一条未截断的用户问题是“甲公司 2024 年年报披露的营业收入是多少？”，追问“那 2023 年呢？”可改写为同口径的 2023 年问题并重新取证。上一问含多个年份、其他数字或多个公司时不能依赖这条规则。S004 的制度条款配对也不能保证年报文件筛选正确。
 
 **设计建议，尚未完成通用目录与以下虚构数据的端到端验收。**
 
@@ -218,11 +220,11 @@ flowchart TD
 
 ### 先离线回归，再提交新请求
 
-在仓库根目录使用项目测试环境执行差额模板、无效重试和首字前保护的回归用例。
+当前版本可在仓库根目录执行通用计算、无效重试和首字前保护的回归用例。
 
 ```bash
 python -m pytest -q \
-  tests/unit/orchestration/test_policy_difference.py \
+  tests/unit/orchestration/test_document_formula.py \
   tests/unit/orchestration/test_analysis_retry_guard.py \
   tests/unit/orchestration/test_unverified_answer.py
 ```
@@ -230,7 +232,7 @@ python -m pytest -q \
 | 修改位置 | 建议一起运行的回归测试 |
 |---|---|
 | 表格、列表、裁剪 | [原文坐标](../../tests/unit/ingestion/test_structured_sources.py) · [证据映射](../../tests/unit/query/test_structured_evidence.py) · [表格目标](../../tests/unit/retrieval/test_structured_targets.py) |
-| 公司范围、适用条款、库存 | [公司](../../tests/unit/retrieval/test_company_scope.py) · [制度](../../tests/unit/orchestration/test_policy_scope.py) · [台账](../../tests/unit/orchestration/test_scoped_ledger.py) |
+| 公司范围、适用条款、库存 | [公司](../../tests/unit/retrieval/test_company_scope.py) · [上下文](../../tests/unit/orchestration/test_evidence_context_links.py) · [表格和公式](../../tests/unit/orchestration/test_document_formula.py) |
 | 计划、工具、分析复核 | [研究依赖](../../tests/unit/query/test_research_dag.py) · [工具事务](../../tests/unit/orchestration/test_tool_supervisor.py) · [复核绑定](../../tests/unit/orchestration/test_analysis_review_binding.py) |
 | 版本协议、采集和评分 | [预检](../../tests/unit/evals/test_runtime_preflight.py) · [轨迹](../../tests/unit/evals/test_supervisor_trace.py) · [评分](../../tests/unit/evals/test_runtime_scoring.py) |
 

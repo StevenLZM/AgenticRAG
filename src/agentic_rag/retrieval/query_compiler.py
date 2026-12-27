@@ -28,8 +28,7 @@ def _literal_mentions(text: str) -> tuple[ScopeResolution, ...]:
     found = []
     for match in re.finditer(pattern, text):
         value = match.group("company")
-        if value in {"我们公司", "我的公司", "本公司", "其他公司", "哪个公司"}:
-            continue
+        ambiguous = value in {"我们公司", "我的公司", "本公司", "其他公司", "哪个公司"}
         found.append(
             ScopeResolution(
                 field="company",
@@ -38,60 +37,43 @@ def _literal_mentions(text: str) -> tuple[ScopeResolution, ...]:
                 source_ref="user-question",
                 source_span=match.span("company"),
                 resolution_status="unresolved"
-                if re.search(r"[两多各几]家公司$", value)
+                if ambiguous or re.search(r"[两多各几]家公司$", value)
                 else "resolved",
-            )
-        )
-    for match in re.finditer(r"普通员工|管理人员|外包人员", text):
-        found.append(
-            ScopeResolution(
-                field="population",
-                value=match.group(),
-                source_kind="explicit_user",
-                source_ref="user-question",
-                source_span=match.span(),
             )
         )
     return tuple(found)
 
 
-def single_identifier(text: str) -> str | None:
-    """Return a unique literal hyphenated key, excluding calendar dates and prose."""
-    keys = {
-        token for token in re.findall(r"[A-Za-z0-9_-]+", text)
-        if re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+", token)
-        and re.search("[A-Za-z]", token) and re.search("[0-9]", token)
+def _selected_profile_values(
+    business: QueryBusinessContext,
+    assigned: tuple[ScopeResolution, ...],
+    mentions: tuple[ScopeResolution, ...],
+) -> tuple[ScopeResolution, ...]:
+    """Only explicitly selected, frozen values may fill an unassigned field.
+
+    A profile is context for the planner. The compiler cannot infer applicability
+    from first-person wording or from membership in a known population.
+    """
+    profile = business.trusted_profile
+    if profile is None:
+        return assigned
+    existing = {r.field for r in assigned}
+    selected = {
+        (m.field, m.value) for m in mentions
+        if m.field not in existing and m.resolution_status == "resolved"
     }
-    return next(iter(keys)) if len(keys) == 1 else None
-
-
-def single_company(text: str) -> str | None:
-    """A literal ranking hint only. An ambiguous comparison has no single target."""
-    if text.count("公司") != 1 or re.search(r"(?:哪|这|那|某|几)家公司", text):
-        return None
-    mentions = _literal_mentions(re.sub(r"^(?:检索|查找|搜索|查阅)\s*", "", text.strip()))
-    return next((m.value for m in mentions if m.field == "company" and m.resolution_status == "resolved"), None)
-
-
-def preserve_company(query: str, question: str) -> str:
-    """Keep an explicit company when a legacy planner shortens its search terms."""
-    company = single_company(question)
-    if not company or query.count("公司") > 1:
-        return query
-    other = single_company(query)
-    if other == company:
-        return query
-    # Do not rewrite an unrelated company into a single-company query.
-    if company in query:
-        suffix = query.replace(company, "", 1).strip()
-    elif other and company.endswith(other):
-        suffix = query.replace(other, "", 1).strip()
-    elif "公司" in query:
-        return query
-    else:
-        suffix = query
-    focused = f"{company} {suffix}".strip()
-    return focused if len(focused) <= 8000 else query
+    if any(r.field == "company" and r.value not in profile.companies for r in assigned):
+        return assigned
+    return assigned + tuple(
+        ScopeResolution(
+            field=field, value=value, source_kind="trusted_profile", source_ref=profile.revision
+        )
+        for field, value in (
+            *(("company", name) for name in profile.companies),
+            ("population", profile.population),
+        )
+        if value and (field, value) in selected
+    )
 
 
 class QueryCompiler:
@@ -142,7 +124,7 @@ class QueryCompiler:
     @staticmethod
     def _meaning(
         business: QueryBusinessContext,
-    ) -> tuple[tuple[ScopeResolution, ...], str]:
+    ) -> tuple[ScopeResolution, ...]:
         explicit_fields = {r.field for r in business.source_scope}
         resolved = business.source_scope + tuple(
             r for r in business.confirmed_reference if r.field not in explicit_fields
@@ -162,46 +144,7 @@ class QueryCompiler:
                 tuple(r for r in resolved if r.field not in fields)
                 + business.task_targets
             )
-        status = "resolved"
-        self_directed = bool(
-            re.search(
-                r"我们公司|我的公司|我(?:去|要|出差)|本公司", business.source_question
-            )
-        )
-        if self_directed:
-            profile = business.trusted_profile
-            companies = {r.value for r in resolved if r.field == "company"}
-            if not companies and (profile is None or not profile.companies):
-                status = "unresolved"
-            elif not companies and len(profile.companies) != 1:
-                status = "ambiguous"
-            elif (
-                profile is not None
-                and len(profile.companies) == 1
-                and (not companies or companies == {profile.companies[0]})
-            ):
-                # Own-profile defaults apply only to a still-missing field in
-                # a self-directed own-company scope, never another company.
-                existing = {r.field for r in resolved}
-                defaults = tuple(
-                    ScopeResolution(
-                        field=field,
-                        value=value,
-                        source_kind="trusted_profile",
-                        source_ref=profile.revision,
-                        resolution_status="defaulted",
-                        is_default=True,
-                    )
-                    for field, value in (
-                        ("company", profile.companies[0]),
-                        ("population", profile.population),
-                    )
-                    if value and field not in existing
-                )
-                resolved += defaults
-                if defaults:
-                    status = "defaulted"
-        return resolved, status
+        return resolved
 
     @classmethod
     def for_task(
@@ -217,8 +160,9 @@ class QueryCompiler:
         Literal checks provide early rejection only. They cannot authorize or
         narrow directory-only names; the async compiler owns that decision.
         """
-        meaning, _ = cls._meaning(business)
-        for mention in _literal_mentions(target):
+        mentions = _literal_mentions(target)
+        meaning = _selected_profile_values(business, cls._meaning(business), mentions)
+        for mention in mentions:
             if mention.resolution_status not in {"resolved", "defaulted"} or not any(
                 r.field == mention.field
                 and r.value == mention.value
@@ -266,9 +210,10 @@ class QueryCompiler:
             if request.query == business.source_question
             else await self.mentions(request.query)
         )
-        resolved, status = self._meaning(business)
+        resolved = self._meaning(business)
         for objective in business.task_objectives:
             mentions = await self.mentions(objective.text)
+            resolved = _selected_profile_values(business, resolved, mentions)
             for mention in mentions:
                 if mention.resolution_status not in {
                     "resolved",
@@ -298,6 +243,7 @@ class QueryCompiler:
             resolved = tuple(r for r in resolved if r.field not in fields) + narrowed
         # A generated search may narrow an assigned comparison, never invent a target.
         if request.query != business.source_question:
+            resolved = _selected_profile_values(business, resolved, explicit)
             for item in explicit:
                 allowed = {r.value for r in resolved if r.field == item.field}
                 if item.value not in allowed or item.resolution_status not in {
@@ -314,6 +260,7 @@ class QueryCompiler:
                 for r in resolved
                 if r.field not in fields or (r.field, r.value) in selected
             )
+        status = "defaulted" if any(r.is_default for r in resolved) else "resolved"
         if any(r.resolution_status in {"ambiguous", "unresolved"} for r in resolved):
             status = (
                 "ambiguous"

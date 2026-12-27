@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter
 
 from agentic_rag.query.evidence_builder import EvidenceBuilder, EvidenceCoverageTarget
-from agentic_rag.query.state import business_from_state, QueryState, question_from_state, scope_from_state, snapshot_from_state
+from agentic_rag.query.state import business_from_state, planning_context, QueryState, question_from_state, scope_from_state, snapshot_from_state
 from agentic_rag.retrieval.models import EvidenceBatch
 from agentic_rag.runtime.model_gateway import ModelCall, load_prompt
 from agentic_rag.tool_runtime.models import ToolContext, ToolDefinition, ToolError, ToolResult
@@ -123,6 +123,7 @@ def tool_prompt_context(state: QueryState) -> dict[str, Any]:
     # Provider payloads and document batches stay outside the model transcript.
     observations = value["observations"][-12:]
     return {"question": question_from_state(state), "route_assessment": state.get("route_assessment", {}),
+            **planning_context(state),
             "conversation": state.get("routing_context", {}), "memory": state.get("memory_context", {}),
             "capabilities": state.get("capabilities", {}), "loaded_tools": value["loaded"],
             "observations": observations, "remaining_actions": max(0, 24 - value["steps"])}
@@ -277,4 +278,4 @@ def document_question(state: QueryState) -> str | None:
         return None
     raw_queries = value.get("document_queries", [])
     queries = raw_queries if isinstance(raw_queries, list) else []
-    return "请仅基于文档回答以下资料查询，外部地图结果由系统另外展示：\n" + "\n".join(str(q) for q in queries) if queries else None
+    return "请仅基于文档回答以下资料查询，外部工具结果由系统另外展示。\n" + "\n".join(str(q) for q in queries) if queries else None

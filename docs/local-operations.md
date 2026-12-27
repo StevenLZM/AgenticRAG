@@ -1,6 +1,8 @@
 # 本地运行手册
 
-Supervisor / Retrieval / Analysis 新运行时的迁移、角色进程、流式协议、恢复与回滚，见 [专用运行说明](supervisor-runtime.md)。新请求默认由 Supervisor v2 处理。后文涉及 QueryGraph、Router、旧 checkpoint 和旧 Query Worker 的说明仅用于兼容部署。
+Supervisor / Retrieval / Analysis 新运行时的迁移、角色进程、流式协议、恢复与回滚，见 [专用运行说明](supervisor-runtime.md)。新请求默认由 Supervisor v3 处理。已有配置显式指定 v2 时继续使用旧审核链。后文涉及 QueryGraph、Router、旧 checkpoint 和旧 Query Worker 的说明仅用于兼容部署。
+
+升级自主决策版本前请先排空旧 Run，统一切换 API、Coordinator 和各角色 Worker。新版使用原生工具调用，模型供应商需支持 function calling。新版知识回答会标为 `unreviewed`，客户端须能区分未做独立语义复核与复核通过。现有索引可继续查询，更新已有上下文标注需单独安排重建。详见[升级与回切](supervisor-runtime.md#升级与回切)和[配对测评](supervisor-react-evaluation.md)。
 
 每次执行命令前先加载本地配置：
 
@@ -226,6 +228,8 @@ Query Outbox 与 Query Worker 是两个不同的生产职责，缺一不可。`P
 - `WORKER_DLQ`：修复根因后检查 Run、租约和 Redis dead stream，再走受控重试；不得直接 ACK。
 
 ## DeepSeek 结构化调用与故障诊断
+
+新请求的主模型、轻量模型和可选的 Mem0 自管 LLM 默认均为 `deepseek-flash`。显式设置的 `AGENTIC_RAG_MAIN_MODEL`、`AGENTIC_RAG_LIGHT_MODEL` 和 `AGENTIC_RAG_MEM0_LLM_MODEL` 优先。修改后需统一重启 API、Coordinator 和相关 Worker，已有 Run 保留创建时的模型快照。向量模型和重排模型由各自的配置控制。运行正式评测前需[单独配置独立裁判](formal-rag-evaluation-v2.md)。
 
 `ModelGateway` 是唯一的 DeepSeek 重试和 schema repair 边界。`AGENTIC_RAG_DEEPSEEK_PROTOCOL=auto` 时，如果客户端同时暴露两种接口，优先使用 Chat Completions；只有明确设置 `responses` 才使用 Responses API。结构化调用会请求 JSON object，但最终仍必须通过应用的 Pydantic schema；Markdown JSON 围栏只会被移除，不会放宽字段、枚举、证据 ID 或非空约束。
 

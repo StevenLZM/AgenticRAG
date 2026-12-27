@@ -27,8 +27,27 @@ class Profiles:
         return self.value
 
 
+class Directory:
+    """Per-tenant terms available through an injected, span-checked directory."""
+
+    async def resolve_mentions(self, text):
+        from agentic_rag.retrieval.query_context import ScopeResolution
+
+        return tuple(
+            ScopeResolution(
+                field=field, value=value, source_kind="explicit_user",
+                source_ref="directory", source_span=(text.index(value), text.index(value) + len(value)),
+            )
+            for field, values in [
+                ("population", ("管理人员", "普通员工", "试验组丙")),
+                ("company", ("星河公司", "远山公司")),
+            ]
+            for value in values if value in text
+        )
+
+
 @pytest.mark.asyncio
-async def test_profile_only_defaults_self_directed_and_freezes(tmp_path):
+async def test_profile_frozen_but_not_applied_until_selected_by_task(tmp_path):
     profiles = Profiles()
     compiler = module.QueryCompiler(
         profiles=profiles, artifacts=LocalArtifactStore(tmp_path)
@@ -40,32 +59,36 @@ async def test_profile_only_defaults_self_directed_and_freezes(tmp_path):
     plan = await compiler.compile(
         RetrievalRequest(query=business.source_question), SCOPE, SNAPSHOT, business
     )
-    assert "星河公司" in plan.dense_query and "普通员工" in plan.dense_query
-    assert plan.lexical_core_query == business.source_question
-    assert plan.lexical_scope_terms == ("星河公司", "普通员工")
+    assert plan.dense_query == plan.lexical_core_query == business.source_question
+    assert not plan.lexical_scope_terms
     assert plan.profile_revision == "p1" and profiles.calls == 1
-    assert (
-        plan.rerank_query == plan.protected_query_context + "\n\n" + plan.original_query
-    )
+    assert plan.rerank_query == plan.original_query and not plan.protected_query_context
     saved = compiler.persist(plan)
     assert compiler.load(saved, scope=SCOPE, snapshot=SNAPSHOT) == plan
     assert QueryPlan.model_validate_json(plan.model_dump_json()) == plan
-    inherited = QueryBusinessContext.model_validate_json(business.model_dump_json())
+    assigned = compiler.for_task(business, "星河公司标准", task_ref="lookup:one")
+    inherited = QueryBusinessContext.model_validate_json(assigned.model_dump_json())
     later = await compiler.compile(
         RetrievalRequest(query="上海住宿费用上限"), SCOPE, SNAPSHOT, inherited
     )
     assert later.profile_revision == "p1" and "星河公司" in later.dense_query
+    assert later.lexical_scope_terms == ("星河公司",)
+    assert later.rerank_query == later.protected_query_context + "\n\n" + later.original_query
     assert profiles.calls == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("question", ["远山公司管理人员标准", "差旅制度一般怎么设计"])
+@pytest.mark.parametrize("question", [
+    "远山公司管理人员标准", "差旅制度一般怎么设计", "我要了解月球", "我去参加展览",
+    "我出差时能用什么离线工具", "外包人员和普通员工是什么意思", "管理人员的职责",
+])
 async def test_explicit_other_company_or_general_never_uses_profile(question):
     plan = await module.QueryCompiler(profiles=Profiles()).compile(
         RetrievalRequest(query=question), SCOPE, SNAPSHOT, None
     )
     assert plan.dense_query == question and not plan.lexical_scope_terms
     assert "星河公司" not in plan.rerank_query
+    assert all(r.field != "population" for r in plan.effective_business_scope)
     assert plan.effective_filter.user_id == SCOPE.user_id
 
 
@@ -84,8 +107,9 @@ async def test_missing_ambiguous_profile_and_task_conflict():
         RetrievalRequest(query="我们公司标准"), SCOPE, SNAPSHOT, None
     )
     assert (
-        plan.resolution_status == "ambiguous"
+        plan.resolution_status == "unresolved"
         and plan.dense_query == plan.original_query
+        and not plan.business_filter
     )
     business = await compiler.freeze("星河公司普通员工标准", SCOPE)
     with pytest.raises(module.BusinessScopeConflict):
@@ -204,6 +228,7 @@ async def test_retrieval_both_entry_points_compile_once_and_persist(tmp_path):
         )
     )
     business = await compiler.freeze("我去上海出差住宿标准", SCOPE)
+    business = compiler.for_task(business, "星河公司标准", task_ref="lookup:2")
     for call in (service.retrieve, service.retrieve_candidates):
         result = await call(
             RetrievalRequest(query=business.source_question),
@@ -216,7 +241,7 @@ async def test_retrieval_both_entry_points_compile_once_and_persist(tmp_path):
             and result.query_plan_hash == result.query_plan.plan_hash
         )
         assert seen["dense"] == result.query_plan.dense_query
-        assert seen["lexical"] == (business.source_question, ("星河公司", "普通员工"))
+        assert seen["lexical"] == (business.source_question, ("星河公司",))
         assert seen["rerank"][:2] == (
             result.query_plan.rerank_query,
             result.query_plan.protected_query_context,
@@ -225,14 +250,17 @@ async def test_retrieval_both_entry_points_compile_once_and_persist(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_profile_defaults_do_not_erase_explicit_population_and_tools_cannot_replace_defaults():
-    compiler = module.QueryCompiler(profiles=Profiles())
-    business = await compiler.freeze("我出差，管理人员住宿标准", SCOPE)
+async def test_model_can_select_a_profile_value_but_cannot_overwrite_a_directory_target():
+    compiler = module.QueryCompiler(profiles=Profiles(), directory=Directory())
+    business = await compiler.freeze("试验组丙的规则", SCOPE)
+    business = compiler.for_task(business, "星河公司标准", task_ref="lookup:3")
     plan = await compiler.compile(
         RetrievalRequest(query=business.source_question), SCOPE, SNAPSHOT, business
     )
     assert "星河公司" in plan.dense_query and "普通员工" not in plan.dense_query
     assert not plan.allow_query_windows
+    with pytest.raises(module.BusinessScopeConflict):
+        await compiler.compile(RetrievalRequest(query="普通员工规则"), SCOPE, SNAPSHOT, business)
     own = await compiler.freeze("我出差住宿标准", SCOPE)
     plan = await compiler.compile(
         RetrievalRequest(query="星河公司普通员工上海住宿标准"), SCOPE, SNAPSHOT, own
@@ -317,7 +345,7 @@ async def test_unknown_shorthand_and_ambiguous_directory_never_invent_entities()
 
 @pytest.mark.asyncio
 async def test_task_profile_projection_preserves_explicit_population():
-    compiler = module.QueryCompiler(profiles=Profiles())
+    compiler = module.QueryCompiler(profiles=Profiles(), directory=Directory())
     business = await compiler.freeze("我出差，管理人员标准", SCOPE)
     task = compiler.for_task(business, "星河公司住宿标准", task_ref="task:1")
     plan = await compiler.compile(
@@ -415,7 +443,7 @@ async def test_confirmed_company_survives_explicit_population_per_field(profile)
     from agentic_rag.retrieval.query_context import ScopeResolution
 
     compiler = module.QueryCompiler(
-        profiles=Profiles() if profile else None,
+        profiles=Profiles() if profile else None, directory=Directory(),
         coverage=Coverage(certificate(), certificate().binding),
     )
     business = await compiler.freeze("我出差，管理人员住宿标准", SCOPE)
@@ -537,7 +565,7 @@ async def test_field_precedence_keeps_confirmed_company_under_task_population():
 
 
 @pytest.mark.asyncio
-async def test_self_directed_confirmed_own_company_defaults_only_missing_population():
+async def test_confirmed_company_does_not_imply_profile_population():
     from agentic_rag.retrieval.query_context import ScopeResolution
 
     compiler = module.QueryCompiler(profiles=Profiles())
@@ -561,7 +589,6 @@ async def test_self_directed_confirmed_own_company_defaults_only_missing_populat
         r.field: (r.value, r.source_kind) for r in plan.effective_business_scope
     } == {
         "company": ("星河公司", "confirmed_reference"),
-        "population": ("普通员工", "trusted_profile"),
     }
 
 

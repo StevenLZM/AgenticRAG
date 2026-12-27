@@ -42,7 +42,8 @@
 | 运行时 | 实验中的执行版本 / 回答协议 | 轨迹来源 | 证据与终态 |
 | --- | --- | --- | --- |
 | QueryGraph | `query-v2` / `answer-v1` | `query_checkpoint` | 核对 SQL Run 和 SQLite 最终检查点，读取实际打包证据、引用、Todo 变化和审计结果。旧 HTTP 协议省略版本或返回 null |
-| Supervisor v2（默认） | `supervisor-v2` / `answer-v3` | `supervisor_sql` | 核对主模型工具决策、调用回执、独立快检组、任务版本、验收、引用和流式终态。首阶段为 Supervisor。按阶段区分工作项、模型操作、实际请求与费用。 |
+| Supervisor v3（默认） | `supervisor-v3` / `answer-v3` | `supervisor_sql` | 回放原生工具调用，核对文档、计算与引用绑定。未终审回答记为 `unreviewed`。 |
+| Supervisor v2 | `supervisor-v2` / `answer-v3` | `supervisor_sql` | 核对主模型工具决策、调用回执、独立快检组、任务版本、验收、引用和流式终态。首阶段为 Supervisor。按阶段区分工作项、模型操作、实际请求与费用。 |
 | Supervisor v1 | `supervisor-v1` / `answer-v2` | `supervisor_sql` | 核对任务、结果、证据快照、最终冻结输入和流式事件。读取组版本、依赖、缺口、接纳情况及独立质量结论。无需 SQLite |
 
 `preflight.json` 和 `experiment.json` 记录 `execution_version`、`answer_protocol_version`、`trace_source` 和 `scoring_policy_version`。对比实验时每套部署各跑一次预检，保持语料、金标、题目、模型、评分策略和预算一致，使用独立输出目录。
@@ -55,7 +56,7 @@
 
 - API明确启用`AGENTIC_RAG_ALLOW_EVALUATION_REQUESTS=true`并重启；默认配置false。只接受隔离`eval-v2-`thread、服务器固定用户、memory_policy=disabled及有限候选预算。不会清空Mem0或修改普通会话。
 - 固定Ragas0.4.2，独立评测venv；`RAG_EVAL_PYTHON`可指定已配置的解释器。脚本不自动安装依赖。
-- 默认裁判是`Settings.light_model`，与main回答模型不同。可用`RAG_EVAL_JUDGE_MODEL/BASE_URL/API_KEY`配置独立模型/供应商；密钥不写结果。
+- 正式评测默认读取 `Settings.light_model`。当前主、轻角色均为 `deepseek-flash`，同一服务的同一模型会被独立裁判预检拒绝。请在评测进程中设置 `RAG_EVAL_JUDGE_MODEL` 指向独立裁判，使用其他服务时同时设置 `RAG_EVAL_JUDGE_BASE_URL` 和 `RAG_EVAL_JUDGE_API_KEY`。密钥不写入结果。短文档脚本使用轻量角色，同模型评分只能作为诊断。
 - 裁判temperature=0，schema/rubric/judge/embedding版本及指纹写入实验；人工校准未完成会明确标注。不是“换个模型就保证裁判正确”。
 - 官方DeepSeek裁判默认禁用thinking，输出上限8192，避免推理耗尽输出预算后JSON被截断；配置纳入裁判指纹。
 - `--retrieval-budget <JSON>`接收dense_k/bm25_k/rrf_k/rerank_k/parent_k/rrf_constant；输出预算不可超过上游，最大有限。用于本Run，不发布到生产默认参数。默认40/40→30→10→6不变。

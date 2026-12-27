@@ -31,14 +31,14 @@ def test_actions_do_not_admit_generic_tool_calls_or_mixed_mutations():
     "青峰科技公司2024年3月16日断电持续了几分钟？",
     "《蓝山员工手册》中“假期”有哪些规则？",
 ])
-async def test_scoped_lookup_searches_before_clarification(question):
+async def test_legacy_router_preserves_model_clarification_for_any_wording(question):
     from agentic_rag.orchestration.supervisor import Supervisor
 
     execution = Execution({"kind": "clarify", "reason": "No public record, missing document",
                            "clarification": "Please supply a source.", "requires_calculation": False,
                            "multiple_targets": "单位" in question})
     route = await Supervisor().route(question, execution)
-    assert route.fast and not route.clarification
+    assert route.kind == "clarify" and route.clarification == "Please supply a source."
     assert "knowledge base" in execution.calls[0][1]["instructions"]
 
 
@@ -72,10 +72,10 @@ async def test_lookup_guard_preserves_business_context_and_calculation():
     assert (await Supervisor().route(question, calculation)).kind == "analysis"
 
 
-async def test_measurement_unit_does_not_require_an_independent_research_task():
+async def test_legacy_router_does_not_override_multiple_targets():
     from agentic_rag.orchestration.supervisor import Supervisor
 
     execution = Execution({"kind": "fact", "reason": "value and unit", "requires_calculation": False,
                            "multiple_targets": True})
     route = await Supervisor().route("青峰公司2022年补贴的金额是多少？单位是什么？", execution)
-    assert route.fast
+    assert route.multiple_targets and not route.fast

@@ -308,3 +308,43 @@ async def test_top_k_override_is_applied_only_to_recall_lanes(
     assert deps.vector.calls[0][2] == 7
     assert deps.lexical.calls[0][2] == 7
     assert deps.reranker.calls[0][2] == 10  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("strategy,lanes", [
+    ("hybrid", {"dense", "bm25"}), ("semantic", {"dense"}), ("keyword", {"bm25"}),
+])
+@pytest.mark.parametrize("candidates_only", [False, True])
+async def test_model_selects_lanes_with_same_scope_and_budget(deps, strategy, lanes, candidates_only):
+    service = RetrievalService(deps)
+    request = RetrievalRequest(query=REQUEST.query, strategy=strategy, document_ids=("document-1",), top_k_override=3)
+    run = service.retrieve_candidates if candidates_only else service.retrieve
+    batch = await run(request, SCOPE, SNAPSHOT)
+    assert batch.observation.strategy == strategy
+    assert {name for name in ("dense", "bm25") if batch.observation.stages[name]} == lanes
+    assert not batch.degraded_components
+    for name, calls in (("dense", deps.vector.calls), ("bm25", deps.lexical.calls)):
+        assert len(calls) == int(name in lanes)
+        if calls:
+            _, selector, limit = calls[0]
+            assert selector.user_id == SCOPE.user_id
+            assert selector.document_ids == ("document-1",)
+            assert selector.index_generation == SNAPSHOT.index_generation
+            assert limit == 3
+
+
+@pytest.mark.parametrize("strategy,lane", [("semantic", "dense"), ("keyword", "bm25")])
+async def test_requested_single_lane_failure_does_not_silently_change_strategy(deps, strategy, lane):
+    deps.vector.error = deps.lexical.error = OSError("temporarily offline")
+    with pytest.raises(RetrievalUnavailable) as exc:
+        await RetrievalService(deps).retrieve(
+            RetrievalRequest(query=REQUEST.query, strategy=strategy), SCOPE, SNAPSHOT
+        )
+    assert set(exc.value.failures) == {lane}
+    assert len(deps.vector.calls) + len(deps.lexical.calls) == 1
+
+
+def test_legacy_request_defaults_to_hybrid_and_rejects_unknown_lanes():
+    from pydantic import ValidationError
+    assert RetrievalRequest(query="question").strategy == "hybrid"
+    with pytest.raises(ValidationError):
+        RetrievalRequest(query="question", strategy="untrusted")

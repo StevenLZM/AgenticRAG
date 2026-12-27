@@ -21,6 +21,8 @@ async def enqueue_task(db: AsyncSession, run: dict[str, Any], key: str) -> str |
     task = run["data"]["tasks"][key]
     for dependency in task["spec"]["dependencies"]:
         upstream = run["data"]["tasks"][dependency["task_key"]]
+        if not upstream.get("accepted_ref"):
+            return None
         if upstream["acceptance"] != "accepted":
             if not (dependency["allow_partial"] and upstream["acceptance"] == "partial"):
                 return None
@@ -84,6 +86,10 @@ async def submit_plan_locked(db: AsyncSession, run: dict[str, Any], decision_id:
         raise BudgetExceeded("group assessment reservation exhausted")
     account["used"] += len(plan.groups)
     for spec in plan.tasks:
+        if spec.agent_type == "analysis" and spec.required_for_answer:
+            data["requires_analysis"] = True
+            if spec.calculation_required:
+                data["requires_calculation"] = True
         data["tasks"][spec.key] = {
             "spec": spec.model_dump(mode="json"), "revision": 1, "input_version": 1, "round_id": 1,
             "state": "waiting_dependencies", "acceptance": "pending", "result_refs": [],

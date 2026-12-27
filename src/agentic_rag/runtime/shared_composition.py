@@ -79,9 +79,13 @@ def _credential(value: object, name: str) -> str:
 
 def build_query_snapshot(settings: Settings) -> RuntimeConfigSnapshot:
     supervisor = settings.supervisor_version if settings.supervisor_enabled else None
-    use_tools = supervisor == "supervisor-v2"
+    use_tools = supervisor in ("supervisor-v2", "supervisor-v3")
     try:
-        if use_tools:
+        if supervisor == "supervisor-v3":
+            from agentic_rag.orchestration.react_tools import tool_fingerprint as react_fingerprint
+
+            hashes = {"react_tools": react_fingerprint()}
+        elif use_tools:
             from agentic_rag.orchestration.supervisor_tools import tool_fingerprint
 
             hashes = {"supervisor_tools": tool_fingerprint()}
@@ -96,7 +100,7 @@ def build_query_snapshot(settings: Settings) -> RuntimeConfigSnapshot:
         graph_version=supervisor or "query-v2",
         orchestration_version=supervisor,
         answer_protocol_version="answer-v3" if use_tools else "answer-v2" if supervisor else None,
-        supervisor_review_timeout_seconds=settings.supervisor_review_timeout_seconds if use_tools else None,
+        supervisor_review_timeout_seconds=settings.supervisor_review_timeout_seconds if supervisor == "supervisor-v2" else None,
         prompt_version="prompt-v3" if use_tools else "prompt-v2",
         routing_policy_version=None if use_tools else "routing-v2",
         prompt_hashes=tuple(sorted(hashes.items())),

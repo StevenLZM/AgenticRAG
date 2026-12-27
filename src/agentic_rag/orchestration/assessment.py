@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 
 def validate_grade(grade: GradeResult, bundle: PreparedBundle) -> None:
+    if grade.decision == "sufficient" and (grade.gaps or any(c.status == "conflict" for c in grade.coverage)):
+        raise ValueError("sufficient grade cannot conceal gaps or conflicting evidence")
     if grade.decision == "sufficient" and bundle.packed.scope_evidence_missing:
         raise ValueError("scope_evidence_missing prevents sufficient grade")
     if grade.bundle_hash != bundle.bundle_hash:
@@ -28,6 +30,14 @@ def validate_grade(grade: GradeResult, bundle: PreparedBundle) -> None:
     for item in grade.coverage:
         if not set(item.evidence_refs) <= allowed or (item.status == "supported" and not item.evidence_refs):
             raise ValueError("grade has unsupported evidence references")
+    supported_refs = {r for c in grade.coverage if c.status == "supported" for r in c.evidence_refs}
+    for link in grade.context_links:
+        if not {link.evidence_ref, *link.context_refs} <= supported_refs or link.evidence_ref in link.context_refs:
+            raise ValueError("context links need distinct, supported references")
+        origins = {(bundle.packed.manifest[r].document_id, bundle.packed.manifest[r].document_version_id)
+                   for r in (link.evidence_ref, *link.context_refs)}
+        if len(origins) != 1:
+            raise ValueError("context link crosses a document or version")
     for finding in grade.findings:
         if not finding.evidence_refs or not set(finding.evidence_refs) <= allowed:
             raise ValueError("finding has no verified source")
@@ -35,7 +45,7 @@ def validate_grade(grade: GradeResult, bundle: PreparedBundle) -> None:
         if gap.criterion_id not in criteria or not set(gap.evidence_refs) <= allowed:
             raise ValueError("gap has invalid criterion or evidence")
     supported = {c.criterion_id for c in grade.coverage if c.status == "supported"}
-    if grade.decision == "sufficient" and not {c.id for c in bundle.criteria if c.required} <= supported:
+    if grade.decision == "sufficient" and (not supported or not {c.id for c in bundle.criteria if c.required} <= supported):
         raise ValueError("sufficient grade lacks required coverage")
 
 
@@ -60,7 +70,11 @@ async def constrain_sources(db: AsyncSession, run: dict[str, Any], item: dict[st
     group["contract_gaps"] = [g.model_dump(mode="json") for g in gaps]
     if not gaps:
         return payload
+    retained = {r for c in grade.coverage if c.status == "supported" and c.criterion_id not in blocked
+                for r in c.evidence_refs}
     return grade.model_copy(update={
+        "context_links": tuple(link for link in grade.context_links
+                               if {link.evidence_ref, *link.context_refs} <= retained),
         "decision": "insufficient" if grade.decision == "sufficient" else grade.decision,
         "coverage": tuple(c.model_copy(update={"status": "unsupported", "evidence_refs": (), "explanation": "Required source contract not satisfied"}) if c.criterion_id in blocked else c for c in grade.coverage),
         "gaps": tuple((*grade.gaps, *gaps))[:32],
@@ -124,6 +138,8 @@ async def accept_locked(db: AsyncSession, run: dict[str, Any], group_key: str, r
     frozen = (await db.execute(select(schema.snapshots.c.data).where(schema.snapshots.c.id == group["snapshot_id"]))).scalar_one()
     supported = {c.criterion_id for c in grade.coverage if c.status == "supported"}
     complete = frozen["collection_completeness"] == "complete" and grade.decision == "sufficient"
+    if grade.requires_calculation:
+        run["data"]["requires_analysis"] = run["data"]["requires_calculation"] = True
     group["acceptance"] = "accepted" if complete else "partial" if supported else "rejected"
     group["accepted_grade_ref"] = result_id
     for member in frozen["members"]:
@@ -132,7 +148,7 @@ async def accept_locked(db: AsyncSession, run: dict[str, Any], group_key: str, r
         task = run["data"]["tasks"][member["task_key"]]
         required = {c["id"] for c in task["spec"]["criteria"] if c["required"]}
         supplied = supported & {c["id"] for c in task["spec"]["criteria"]}
-        accepted = bool(required <= supplied) and member["status"] == "succeeded"
+        accepted = bool(supplied) and required <= supplied and member["status"] == "succeeded"
         evidence = {content_hash({k: v for k, v in item.model_dump(mode="json").items() if k not in ("evidence_id", "covered_target_ids")})
                     for item in bundle.packed.items if member["task_key"] in bundle.source_map.get(item.evidence_id, ())}
         previous = task.get("progress")
@@ -147,7 +163,16 @@ async def accept_locked(db: AsyncSession, run: dict[str, Any], group_key: str, r
             task["state"] = "completed"
         elif task["no_progress_rounds"] >= task["spec"]["budget"]["max_no_progress_rounds"]:
             task["state"] = "blocked"
+    # Only current, supported excerpts may guide later decisions. Full originals
+    # are resolved from the immutable bundle again for analysis and publication.
+    refs = {ref for c in grade.coverage if c.status == "supported" for ref in c.evidence_refs}
+    excerpts = [
+        {"id": i.evidence_id, "document": i.document_id, "version": i.document_version_id,
+         "excerpt": i.content[:480], "truncated": len(i.content) > 480}
+        for i in bundle.packed.items if i.evidence_id in refs
+    ][:6]
     run["data"]["accepted"][group_key] = {
+        "evidence": excerpts,
         "grade_ref": result_id, "bundle_ref": group["prepared_ref"], "snapshot_id": group["snapshot_id"],
         "acceptance": group["acceptance"], "supported_criteria": sorted(supported),
     }

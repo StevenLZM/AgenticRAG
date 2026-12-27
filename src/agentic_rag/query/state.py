@@ -11,7 +11,7 @@ import json
 from typing import Any, NotRequired, TypedDict, cast
 
 from agentic_rag.domain.models import UserScope
-from agentic_rag.retrieval.query_context import QueryBusinessContext
+from agentic_rag.retrieval.query_context import QueryBusinessContext, business_view
 from agentic_rag.runtime.models import RuntimeConfigSnapshot
 
 
@@ -129,6 +129,16 @@ def business_from_state(state: QueryState) -> QueryBusinessContext | None:
     if value is None:
         return None
     context = QueryBusinessContext.model_validate(value)
-    if context.owner_id != scope_from_state(state).user_id:
+    if context.owner_id != scope_from_state(state).user_id or (
+        context.trusted_profile and context.trusted_profile.owner_id != context.owner_id
+    ):
         raise InvalidQueryState("business context owner mismatch")
     return context
+
+
+def planning_context(state: QueryState) -> dict[str, Any]:
+    """Only expose the validated semantic projection to planning models."""
+    business = business_from_state(state)
+    if business is None:
+        return {}
+    return {"business_context": business_view(business.model_dump(mode="json"))}

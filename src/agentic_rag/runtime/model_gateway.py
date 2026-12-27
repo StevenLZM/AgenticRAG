@@ -46,6 +46,8 @@ class ModelCall(BaseModel):
     # Explicit opt-in for DeepSeek calls; legacy callers keep provider defaults.
     thinking: Literal["enabled", "disabled"] | None = None
 
+    tools: tuple[dict[str, Any], ...] = ()
+
     def thinking_options(self, protocol: Literal["chat", "responses"]) -> dict[str, Any]:
         if self.thinking is None:
             return {}
@@ -68,6 +70,17 @@ class ModelCall(BaseModel):
     @property
     def effective_protocol(self) -> Literal["auto", "chat", "responses"]:
         return self.protocol or self.snapshot.deepseek_protocol
+
+
+class FunctionRequest(BaseModel):
+    """Untrusted provider arguments. Only the runtime can resolve a tool."""
+    name: str
+    arguments: str
+
+
+class ToolTurn(BaseModel):
+    text: str = ""
+    calls: tuple[FunctionRequest, ...] = ()
 
 
 class ModelResponse(BaseModel, Generic[T]):
@@ -172,6 +185,43 @@ class ModelGateway:
             output_tokens=result.output_tokens,
             attempts=result.attempts,
             latency_ms=result.latency_ms,
+        )
+        return result
+
+    async def complete_tools(self, call: ModelCall) -> ModelResponse[ToolTurn]:
+        """One native function-calling round, including a possible natural stop."""
+        started = time.perf_counter()
+        response, attempts = await self._request_with_retries(
+            call, structured=False, deadline=self._operation_deadline(call), phase="initial"
+        )
+        _require_untruncated(response)
+        choices = _get(response, "choices")
+        message = _get(choices[0], "message") if isinstance(choices, Sequence) and choices else None
+        raw = _get(message, "tool_calls") if message is not None else _get(response, "output")
+        calls = []
+        if isinstance(raw, Sequence):
+            for item in raw:
+                if message is None and _get(item, "type") != "function_call":
+                    continue
+                fn = _get(item, "function") if message is not None else item
+                calls.append(FunctionRequest(
+                    name=_as_string(_get(fn, "name")) or "",
+                    arguments=_as_string(_get(fn, "arguments")) or "",
+                ))
+        # Text alongside a tool request is provisional and must not be published.
+        result = ModelResponse[ToolTurn](
+            value=ToolTurn(text="" if calls else _extract_text(response), calls=tuple(calls)),
+            requested_model=call.requested_model,
+            actual_model=_as_string(_get(response, "model")) or call.requested_model,
+            input_tokens=_usage_value(response, "input_tokens", "prompt_tokens"),
+            output_tokens=_usage_value(response, "output_tokens", "completion_tokens"),
+            attempts=attempts,
+            latency_ms=round((time.perf_counter() - started) * 1_000),
+            usage_complete=attempts == 1 and _reports_output_usage(response),
+        )
+        await emit_model_usage(
+            input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+            attempts=result.attempts, latency_ms=result.latency_ms,
         )
         return result
 
@@ -501,6 +551,8 @@ class ModelGateway:
             }
             if structured:
                 kwargs["response_format"] = {"type": "json_object"}
+            elif call.tools:
+                kwargs["tools"] = [{"type": "function", "function": tool} for tool in call.tools]
             if call.temperature is not None:
                 kwargs["temperature"] = call.temperature
             if call.max_output_tokens is not None:
@@ -519,6 +571,8 @@ class ModelGateway:
             }
             if structured:
                 kwargs["text"] = {"format": {"type": "json_object"}}
+            elif call.tools:
+                kwargs["tools"] = [{"type": "function", **tool} for tool in call.tools]
             if call.temperature is not None:
                 kwargs["temperature"] = call.temperature
             if call.max_output_tokens is not None:

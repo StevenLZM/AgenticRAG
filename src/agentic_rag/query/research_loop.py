@@ -41,7 +41,6 @@ from agentic_rag.query.todos import (
 )
 from agentic_rag.query.tools import ResearchContext, ResearchToolset, RetrievalPort
 from agentic_rag.retrieval.models import EvidenceBatch, ParentEvidence
-from agentic_rag.retrieval.query_compiler import preserve_company
 from agentic_rag.runtime.model_gateway import ModelCall, ModelGateway, StructuredOutputValidationError, load_prompt
 from agentic_rag.safety.context import DataEnvelope
 from agentic_rag.query.tool_loop import (
@@ -397,9 +396,8 @@ class ResearchAgentLoop:
 
         if isinstance(action, RetrieveEvidence):
             try:
-                query = action.query if context.business_context else preserve_company(action.query, question_from_state(state))
                 batch, addition = await self._tools.retrieve_evidence(
-                    query=query, ctx=context, target_id=action.todo_id,
+                    query=action.query, ctx=context, target_id=action.todo_id,
                 )
                 _validate_packed_inputs((
                     (evidence, tuple(EvidenceBatch.model_validate(raw) for raw in _retrieval_batches(state))),
@@ -428,13 +426,6 @@ class ResearchAgentLoop:
             ) for todo in selected
         }
         memory = state.get("memory_context", {})
-        queries = dict(action.queries)
-        if not context.business_context:
-            for todo in selected:
-                query = queries.get(todo.id, todo.title)
-                focused = preserve_company(query, question_from_state(state))
-                if focused != query:
-                    queries[todo.id] = focused
         try:
             delegated = await self._subagents.delegate(
                 selected, context,
@@ -442,7 +433,7 @@ class ResearchAgentLoop:
                 resolved_todo_ids=frozenset(todo.id for todo in todos if todo.status == "completed"),
                 packed_evidence=evidence, dependency_inputs=dependency_inputs,
                 task_results=_research_state(state).get("results", {}),
-                queries=queries,
+                queries=dict(action.queries),
                 memory_summary=str(memory.get("rendered_context", "")) if isinstance(memory, Mapping) else "",
             )
         except asyncio.CancelledError:

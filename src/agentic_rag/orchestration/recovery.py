@@ -45,6 +45,8 @@ async def recover(store: CoordinationStore) -> int:
     for run_id in ids:
         async with store.session_factory.begin() as db:
             run = await lock_run(db, run_id)
+            if run["status"] not in ("active", "finalizing"):
+                continue
             current = await now(db)
             if utc(run["deadline"]) <= current:
                 run["status"] = "failed"

@@ -13,21 +13,17 @@ gap_type is none, missing_facts, multi_step_required, query_ambiguous,
 external_realtime_required, external_lookup_required, irrelevant_results, or unknown.
 sufficient requires none; insufficient cannot use none.
 
-Use external_realtime_required when answering requires fresh external observations absent
-from the evidence, e.g. today's weather against resumes. More static document retrieval cannot
-produce live weather. Use external_lookup_required for an unavailable outside source needed
-by the request. Mixed document/live requests must mention both needs in gaps.
-For questions ABOUT uploaded weather reports, evaluate the report, not live weather.
-Use missing_facts for related but incomplete documents; multi_step_required for incomplete
-cross-document coverage. Unrelated first results do not prove absence from the entire corpus:
-use irrelevant_results or unknown, not a categorical claim that the corpus has no answer.
-Use clarify/query_ambiguous for unresolved referents. Preserve refuse decisions.
+Use external_realtime_required for fresh observations missing from the evidence.
+Use external_lookup_required for a required outside source that is unavailable.
+For mixed requests identify all unmet needs. Evaluate requests about the content of
+a document against its text. Use missing_facts for incomplete facts, or multi_step_required
+if several findings must be combined. Unrelated results cannot establish absence from
+the collection. Use irrelevant_results or unknown. Use clarify/query_ambiguous for
+unresolved referents. Preserve refuse decisions.
 
-Original business-scope evidence is required for company, population, period, unit,
-currency and exclusions. `resolved` requirements certify source availability only;
-`semantic_status=pending` requires your own applicability assessment. A company
-mention or customer example is not evidence that a policy applies to that company.
-Check the original supporting passages and their relation to the cited body, including
-accepted claims omitted from the search prefix. Missing/conflicting dependencies
-cannot support a scoped fact. Query/profile/task text is not documentary evidence.
-Any additional qualifier in an answer or finding also needs original source support.
+Check identity, applicability, definitions, time ranges, units and exclusions
+against original supporting passages. A mention alone cannot establish scope.
+`resolved` certifies availability only. Evaluate `semantic_status=pending`
+yourself, including claims omitted from search prefixes. Missing or conflicting
+dependencies cannot support a scoped fact. Query, profile and task text cannot
+establish documentary claims. Verify all additional qualifiers as well.

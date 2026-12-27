@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from agentic_rag.orchestration import schema
 from agentic_rag.orchestration.agents import AnalysisResult
-from agentic_rag.orchestration.contracts import CandidateResult, content_hash
+from agentic_rag.orchestration.contracts import CandidateResult, Finding, content_hash
 from agentic_rag.orchestration.evidence import EvidencePreparer
 from agentic_rag.orchestration.execution import StageExecutor
 from agentic_rag.orchestration.store import CoordinationStore
@@ -492,6 +492,7 @@ async def test_research_reuses_fast_results_and_tracks_analysis_bindings(supervi
     lookup = task_payload()
     lookup["sources"]["document_ids"] = ["d-p1", "d-p2"]
     analysis = task_payload("a1", role="analysis", dependencies=[{"task_key": "r1"}])
+    analysis["sources"]["document_ids"] = ["d-p1", "d-p2"]
     group = {**group_payload("r1"), "retained_fast_criteria": ["revenue"]}
     await supervise(store, action="dispatch", plan={"tasks": [lookup, analysis], "groups": [group]})
     result = candidate().model_copy(update={
@@ -501,7 +502,9 @@ async def test_research_reuses_fast_results_and_tracks_analysis_bindings(supervi
     await complete(store, "retrieval", result.model_dump(mode="json"))
     grade_ref, ref = await prepare_and_grade(store, criterion="revenue")
     report = AnalysisResult(
-        task_key="a1", status="completed" if accepted else "needs_input", findings=(), calculations=(), gaps=(),
+        task_key="a1", status="completed" if accepted else "needs_input", calculations=(), gaps=(),
+        findings=(Finding(statement="Revenue is 120 million.", evidence_refs=(ref,), criterion_ids=("revenue",)),)
+        if accepted else (),
         dependency_results={"r1": grade_ref}, context={"thought": "private analysis"},
     )
     await complete(store, "analysis", report.model_dump(mode="json"))
@@ -637,4 +640,20 @@ async def test_empty_partial_is_a_verified_terminal_event_without_model_credit(s
     trace = await collect(engine,run,CONFIG_V2)
     assert trace["answer_origin"] == "terminal_status" and trace["quality_status"] == "unavailable"
     assert not any(w["stage"] in ("quality","answer") for w in trace["work_items"])
+    verify_final_response(dict(run, run_id=run["id"], answer_protocol_version="answer-v3"), trace, SUPERVISOR_V2)
+
+
+@pytest.mark.parametrize("supervisor", [(CONFIG_V2, "Revenue?")], indirect=True)
+async def test_rejected_draft_is_private_and_no_model_answer_gets_credit(supervisor):
+    engine, store = supervisor
+    await decide(store, calls=[{"name": "fast_retrieval", "args": {"query": "revenue", "on_sufficient": "finish"}}])
+    work, = await store.list_ready("fast_retrieval")
+    group = work["payload"]["group_key"]
+    await complete(store, "fast_retrieval", candidate(CONFIG_V2, group, "revenue").model_dump(mode="json"))
+    _, ref = await prepare_and_grade(store)
+    await finish(store, ref, quality="failed")
+    run = await public_run(store, CONFIG_V2)
+    trace = await collect(engine, run, CONFIG_V2)
+    assert trace["answer_origin"] == "terminal_status"
+    assert "120 million" not in trace["public_answer"]["text"] and not trace["cited_evidence_ids"]
     verify_final_response(dict(run, run_id=run["id"], answer_protocol_version="answer-v3"), trace, SUPERVISOR_V2)

@@ -13,6 +13,7 @@ from pydantic import (
     StringConstraints,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from agentic_rag.retrieval.query_context import CoverageBinding, ScopeResolution
 
@@ -40,12 +41,19 @@ class DateRange(BaseModel):
         return self
 
 
+RetrievalStrategy = Literal["hybrid", "keyword", "semantic"]
+
+
 class RetrievalRequest(BaseModel):
     """Agent-provided selectors that exclude all server-owned scope fields."""
 
     model_config = ConfigDict(extra="forbid")
 
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    strategy: RetrievalStrategy = Field(
+        default="hybrid",
+        description="Choose keyword for lexical matching, semantic for vector similarity, or hybrid for both.",
+    )
     search_type: str | None = None
     document_ids: tuple[str, ...] = ()
     content_types: tuple[str, ...] = ()
@@ -137,9 +145,11 @@ class ChildHit(BaseModel):
     )
     rrf_score: float | None = None
     rerank_score: float | None = None
-    # 1 = scoped topic/row, 2 = scope, 3 = direct company and date match.
-    # The raw RRF / encoder scores remain independently observable.
-    scope_priority: Literal[0, 1, 2, 3] = Field(default=0, exclude_if=lambda value: value == 0)
+    # Preserve previously hashed candidate payloads on resume. No ranking
+    # stage reads this legacy field and it is absent from tool schemas.
+    scope_priority: SkipJsonSchema[Literal[0, 1, 2, 3]] = Field(
+        default=0, exclude_if=lambda value: value == 0
+    )
     contextualized_content: str | None = None
     representation_version: Literal["context-v1"] | None = None
     content_hash: str | None = Field(default=None, pattern=SHA256_PATTERN)
@@ -287,6 +297,8 @@ class RetrievalObservation(BaseModel):
     user_id: str
     snapshot_id: str
     index_generation: str
+    # Omit the legacy default to preserve hashes of prior checkpoints.
+    strategy: RetrievalStrategy = Field(default="hybrid", exclude_if=lambda value: value == "hybrid")
     stages: dict[Literal["dense", "bm25", "rrf", "rerank"], tuple[RankedHitRef, ...]]
     selected_parent_ids: tuple[str, ...]
     hydrated_parent_ids: tuple[str, ...]

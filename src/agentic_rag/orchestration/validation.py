@@ -36,8 +36,10 @@ def validate_dispatch(plan: DispatchPlan, existing_tasks: Mapping[str, TaskSpec]
     for task in plan.tasks:
         if task.key in tasks:
             raise ValueError(f"duplicate task key: {task.key}")
-        if task_fingerprint(task) in previous:
+        fingerprint = task_fingerprint(task)
+        if fingerprint in previous:
             raise ValueError("same goal contract already has an existing task; continue it without resetting its budget")
+        previous.add(fingerprint)
         tasks[task.key] = task
     for task in plan.tasks:
         if task.agent_type == "analysis" and any(

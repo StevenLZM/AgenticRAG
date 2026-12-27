@@ -200,3 +200,34 @@ async def test_child_projection_keeps_directory_objective_ancestors():
             queries={"grandchild": "住宿标准"},
         )
     assert len(plans) == 1
+
+
+async def test_planning_receives_only_scope_values_and_rejects_foreign_profile():
+    import json
+    import pytest
+
+    from agentic_rag.models.schemas import RouteDecision
+    from agentic_rag.query.context import ContextBuilder
+    from agentic_rag.query.router import route_query
+    from agentic_rag.query.state import InvalidQueryState
+    from tests.unit.query.test_router_fast_path import FakeGateway
+
+    state = _state()
+    business = await QueryCompiler(profiles=Profiles()).freeze(
+        "星河公司标准", UserScope.model_validate(state["scope"])
+    )
+    state["business_context"] = business.model_copy(
+        update={"permitted_document_ids": ("private",)}
+    ).model_dump(mode="json")
+    gateway = FakeGateway(RouteDecision(route="fast_rag", normalized_query="标准", reason_code="simple"))
+    await route_query(state, gateway)
+    assert len(gateway.calls) == 1
+    projected = json.loads(gateway.calls[0][0].messages[-1]["content"])["business_context"]
+    assert projected["profile"] == {"companies": ["星河公司"]}
+    assert projected["source_scope"][0]["value"] == "星河公司"
+    assert "owner_id" not in str(projected) and "private" not in str(projected)
+    assert (await ContextBuilder().build(state))["business_context"] == projected
+    state["business_context"]["trusted_profile"]["owner_id"] = "other"
+    with pytest.raises(InvalidQueryState):
+        await route_query(state, gateway)
+    assert len(gateway.calls) == 1

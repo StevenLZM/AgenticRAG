@@ -18,9 +18,14 @@ from agentic_rag.orchestration.validation import RETRIEVAL_DEPENDENCY_GUIDANCE
 
 
 def decision_hash(data: dict[str, Any]) -> str:
+    if "react" in data:
+        return content_hash({k: data.get(k) for k in ("react", "question", "history", "tool_calls", "business_context", "decision_count")})
     extra = {}
     if uses_supervisor_tools(data):
         extra = {k: data.get(k) for k in ("tool_calls", "todo_revision", "todos", "requires_analysis", "history", "question", "resolved_question", "active_fast", "fast_finish")}
+    for field in ("requires_calculation", "business_context"):
+        if field in data:
+            extra[field] = data[field]
     return content_hash({
         **extra, "route": data["route"], "tasks": {k: {f: t.get(f) for f in (
             "spec", "revision", "input_version", "round_id", "state", "acceptance", "accepted_ref",
@@ -92,6 +97,10 @@ async def fast_group(db: AsyncSession, run: dict[str, Any], result_id: str, payl
     await enqueue(db, run["id"], "prepare", f"prepare:{key}:1:1", {"group_key": key, "group_revision": 1, "aggregation_version": 1, "snapshot_id": snapshot_id})
 
 
+class InvalidReactResult(RuntimeError):
+    pass
+
+
 class Coordinator:
     def __init__(self, store: CoordinationStore) -> None:
         self.store = store
@@ -100,6 +109,8 @@ class Coordinator:
         from agentic_rag.orchestration.authorization import SourceAccessRevoked
         try:
             await self._advance(run_id)
+        except InvalidReactResult:
+            await self.store.abort(run_id, "INVALID_TOOL_RESULT")
         except SourceAccessRevoked:
             await self.store.abort(run_id, "SOURCE_ACCESS_REVOKED")
 
@@ -111,6 +122,15 @@ class Coordinator:
                 return
             data = run["data"]
             if data.get("answer"):
+                return
+            if data["snapshot"].get("orchestration_version") == "supervisor-v3":
+                from agentic_rag.orchestration.react_loop import advance
+                try:
+                    await advance(db, run, self.store.context_sources)
+                except (ValueError, KeyError, TypeError) as error:
+                    # A corrupt result must roll back this transaction without blocking other runs.
+                    raise InvalidReactResult("invalid durable tool result") from error
+                await save_run(db, run)
                 return
             # Old plans could leave retrievals waiting forever. Surface each
             # once, before applying decisions based on the obsolete task state.
@@ -147,6 +167,7 @@ class Coordinator:
                     from agentic_rag.orchestration.supervisor import RouteDecision
                     route = RouteDecision.model_validate(payload)
                     data["requires_analysis"] = route.kind == "analysis" or route.requires_calculation
+                    data["requires_calculation"] = route.requires_calculation
                     if route.kind == "clarify":
                         await freeze_answer(db, run, context_sources=self.store.context_sources, mode="partial", clarification=route.clarification or "请明确查询范围。")
                     elif route.fast:
@@ -168,7 +189,7 @@ class Coordinator:
                             if group["acceptance"] != "accepted":
                                 data["route"], data["phase"] = "research", "research"
                         elif group_key == "fast" and data["route"] == "fast":
-                            if group["acceptance"] == "accepted":
+                            if group["acceptance"] == "accepted" and not data.get("requires_analysis"):
                                 await freeze_answer(db, run, context_sources=self.store.context_sources)
                             else:
                                 data["route"], data["phase"] = "research", "research"
@@ -179,7 +200,8 @@ class Coordinator:
                             async with db.begin_nested():
                                 if uses_supervisor_tools(data):
                                     from agentic_rag.orchestration.tool_dispatch import apply_decision
-                                    await apply_decision(db, run, result_id, payload["decision"], context_sources=self.store.context_sources)
+                                    await apply_decision(db, run, result_id, payload["decision"], context_sources=self.store.context_sources,
+                                                         query_compiler=self.store.query_compiler)
                                     data.pop("last_rejected", None)
                                     data.pop("supervisor_failed", None)
                                 else:
@@ -220,6 +242,7 @@ class Coordinator:
                     if task.get("dependency_results") is not None and refs != task["dependency_results"]:
                         task["input_version"] += 1
                         task.pop("failure_stage", None)
+                        task.pop("observations", None)
                         task["dependency_results"] = refs
                         task["acceptance"], task["accepted_ref"], task["state"] = "pending", None, "waiting_dependencies"
                         task["assessment_ref"], task["analysis_result_ref"] = None, None

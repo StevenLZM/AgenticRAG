@@ -27,7 +27,7 @@ async def test_even_an_accepted_lookup_cannot_let_answer_fill_in_missing_arithme
 
     await start(store, QUESTION)
     provider = InventedDelta(
-        {"calls": [invoke("fast_retrieval", query=QUESTION)]},
+        {"requires_calculation": True, "calls": [invoke("fast_retrieval", query=QUESTION)]},
         {"action": "finish", "mode": "partial"},
     )
     state = await drive(store, provider)
@@ -56,7 +56,7 @@ async def test_arithmetic_requires_current_calculation_within_budget(store, prob
         data.update(
             answer=None,
             question=QUESTION if problem != "qualitative" else "分析新员工制度调整的原因。",
-            requires_analysis=True,
+            requires_analysis=True, requires_calculation=problem != "qualitative",
             route="research",
         )
         data["groups"]["fast"]["origin"] = "agent_task"
@@ -114,10 +114,12 @@ async def test_restored_unverified_answer_lease_cannot_send_first_token(store):
         run = await lock_run(db, "run-1")
         data = use_v3(run)
         data.update(requires_analysis=True)
+        data.pop("requires_calculation", None)  # restored pre-upgrade lease
         answer = data["answer"]
         answer["input"].update(question=QUESTION, mode="partial")
         answer["input_hash"] = content_hash(answer["input"])
         await save_run(db, run)
+    claim.state.clear()
     claim.state.update(data)
     claim.payload["input_hash"] = answer["input_hash"]
     with pytest.raises(ValueError, match="calculation"):
@@ -128,7 +130,7 @@ async def test_restored_unverified_answer_lease_cannot_send_first_token(store):
 
 
 @pytest.mark.parametrize("omit", [None, 0, 1, 2, 3])
-async def test_approved_period_delta_requires_each_amount_and_scope_even_if_quality_passes(store, omit):
+async def test_any_calculation_requires_every_source_even_if_quality_passes(store, omit):
     from agentic_rag.orchestration.contracts import Criterion
     from agentic_rag.orchestration.evidence import EvidencePreparer
     from tests.unit.orchestration.test_evidence import Hydrator, SNAPSHOT, SCOPE, candidate, ranked
@@ -151,9 +153,9 @@ async def test_approved_period_delta_requires_each_amount_and_scope_even_if_qual
     result = {
         "status": "completed",
         "findings": [
-            {"kind": "calculation", "evidence_refs": ids, "calculation_refs": ["policy-difference"]},
+            {"kind": "calculation", "evidence_refs": ids, "calculation_refs": ["arbitrary-result"]},
         ],
-        "calculations": [{"id": "policy-difference", "operation": "difference", "value": 60}],
+        "calculations": [{"id": "arbitrary-result", "operation": "difference", "value": 60}],
     }
     async with store.session_factory.begin() as db:
         run = await lock_run(db, "run-1")

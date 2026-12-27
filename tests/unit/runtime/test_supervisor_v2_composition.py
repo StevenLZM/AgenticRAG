@@ -34,7 +34,7 @@ from agentic_rag.runtime.run_manager import RunManager, TransactionalRunReposito
 @pytest.fixture(autouse=True)
 def clear_deployment_overrides(monkeypatch):
     for field in (
-        "MAIN_MODEL", "LIGHT_MODEL", "SUPERVISOR_ENABLED", "SUPERVISOR_VERSION",
+        "MAIN_MODEL", "LIGHT_MODEL", "MEM0_LLM_MODEL", "SUPERVISOR_ENABLED", "SUPERVISOR_VERSION",
         "SUPERVISOR_REVIEW_TIMEOUT_SECONDS", "CONTEXT_DEPLOYMENT_ROLES",
     ):
         monkeypatch.delenv(f"AGENTIC_RAG_{field}", raising=False)
@@ -51,20 +51,48 @@ def _settings(**values):
 
 
 def test_new_queries_only_fingerprint_supervisor_tools():
-    settings = _settings(context_release_enabled=True)
+    settings = _settings(supervisor_version="supervisor-v2", context_release_enabled=True)
     validate_context_configuration(settings)
     assert {"coordinator", "all"} <= set(settings.context_deployment_roles)
     snapshot = build_query_snapshot(settings)
     assert snapshot.graph_version == snapshot.orchestration_version == "supervisor-v2"
     assert snapshot.answer_protocol_version == "answer-v3"
     assert snapshot.routing_policy_version is None
-    assert snapshot.main_model_id == "deepseek-v4-pro"
-    assert snapshot.light_model_id == "deepseek-v4-flash"
+    assert snapshot.main_model_id == snapshot.light_model_id == "deepseek-flash"
     assert snapshot.supervisor_review_timeout_seconds == 15.0
     from agentic_rag.orchestration.supervisor_tools import tool_fingerprint
 
     assert snapshot.prompt_hash_map == {"supervisor_tools": tool_fingerprint()}
     assert RuntimeConfigSnapshot.model_validate_json(snapshot.model_dump_json()) == snapshot
+
+
+def test_native_supervisor_is_the_default():
+    from agentic_rag.orchestration.react_tools import tool_fingerprint
+
+    snapshot = build_query_snapshot(_settings())
+    assert snapshot.graph_version == snapshot.orchestration_version == "supervisor-v3"
+    assert snapshot.answer_protocol_version == "answer-v3"
+    assert snapshot.supervisor_review_timeout_seconds is None
+    assert snapshot.prompt_hash_map == {"react_tools": tool_fingerprint()}
+
+
+def test_flash_defaults_are_shared_by_all_entrypoints():
+    from types import SimpleNamespace
+    from agentic_rag.api.query_context import runtime_snapshot
+    from scripts.live_model_smoke import _snapshot
+
+    settings = _settings()
+    container = SimpleNamespace(settings=SimpleNamespace())
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(container=container)))
+    for snapshot in (build_query_snapshot(settings), runtime_snapshot(request), _snapshot(settings)):
+        assert snapshot.main_model_id == snapshot.light_model_id == settings.mem0_llm_model == "deepseek-flash"
+
+
+def test_smoke_uses_the_configured_deployment_models():
+    from scripts.live_model_smoke import _snapshot
+
+    snapshot = _snapshot(_settings(main_model="custom-main", light_model="custom-light"))
+    assert (snapshot.main_model_id, snapshot.light_model_id) == ("custom-main", "custom-light")
 
 
 def test_legacy_runtime_requires_explicit_selection():
@@ -85,9 +113,9 @@ def test_legacy_runtime_requires_explicit_selection():
 
 
 def test_review_timeout_override_is_frozen_and_bounded(monkeypatch):
-    old = build_query_snapshot(_settings())
+    old = build_query_snapshot(_settings(supervisor_version="supervisor-v2"))
     monkeypatch.setenv("AGENTIC_RAG_SUPERVISOR_REVIEW_TIMEOUT_SECONDS", "4.5")
-    new = build_query_snapshot(_settings())
+    new = build_query_snapshot(_settings(supervisor_version="supervisor-v2"))
     assert new.supervisor_review_timeout_seconds == 4.5
     assert new.snapshot_id != old.snapshot_id
     for invalid in (0, -0.5, 301):

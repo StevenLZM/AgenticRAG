@@ -1,6 +1,7 @@
 """Exercise real SQL admission, workers, Inbox and answer projections with a scripted provider."""
 
 import json
+import re
 
 import pytest
 from sqlalchemy import select
@@ -461,15 +462,15 @@ async def test_fast_rejected_on_unsupported_grade_and_can_be_reused_by_spawn(sto
     assert provider.queries == ["revenue", "Annual revenue"]
 
 
-async def test_factual_request_cannot_escape_to_chat_and_loop_stops(store):
+async def test_numerical_claim_cannot_escape_to_chat_and_loop_stops(store):
     await start(store, "你好，帮我查一下甲公司 2024 年年报营业收入")
-    bad = {"calls": [invoke("chat", text="找不到。")]}
+    bad = {"calls": [invoke("chat", text="收入 788 万。")]}
     provider = Provider(bad, bad)
     state = await drive(store, provider)
     assert len(provider.inputs) == 2
     assert not state["tool_calls"]
     assert state["answer"]["input"]["mode"] == "partial"
-    assert state["answer"]["text"] != "找不到。"
+    assert state["answer"]["text"] != "收入 788 万。"
 
 
 async def test_year_followup_rebinds_question_and_never_reuses_last_period(store):
@@ -478,19 +479,25 @@ async def test_year_followup_rebinds_question_and_never_reuses_last_period(store
         {"role": "assistant", "content": "去年 999 万元。"},
     )
     await start(store, "那 2023 年呢？", history=history)
-    provider = Provider({"calls": [invoke("fast_retrieval", query="营业收入", on_sufficient="finish")]})
+    goal = "甲公司 2023 年年报披露的营业收入是多少？"
+    provider = Provider({"resolved_question": goal, "calls": [invoke("fast_retrieval", query=goal, on_sufficient="finish")]})
     state = await drive(store, provider)
     assert provider.queries == ["甲公司 2023 年年报披露的营业收入是多少？"]
     assert "2023" in state["answer"]["input"]["question"]
-    assert "甲公司" in state["answer"]["input"]["question"]
-    assert "999" not in json.dumps(state["answer"]["input"])
-    assert "999" not in provider.requests["GradeResult"].messages[1]["content"]
+    assert state["answer"]["input"]["question"] == "那 2023 年呢？"
+    assert state["answer"]["input"]["resolved_question"] == goal
+    assert provider.inputs[0]["history"] == list(history)
+    # Random result IDs and bundle hashes can contain the same three digits.
+    for payload in (state["answer"]["input"], json.loads(provider.requests["GradeResult"].messages[1]["content"])):
+        assert "history" not in payload
+        assert not re.search(r"(?<![a-zA-Z0-9])999(?![a-zA-Z0-9])", json.dumps(payload, ensure_ascii=False))
 
 
 async def test_arithmetic_obligation_denies_fast_finish_and_chat_shortcuts(store):
     await start(store, "甲公司 2024 年与乙公司 2023 年的营业收入相差多少？")
     provider = Provider(
         {
+            "requires_calculation": True,
             "calls": [
                 invoke("fast_retrieval", query="甲公司 2024 年与乙公司 2023 年营业收入", on_sufficient="finish")
             ]

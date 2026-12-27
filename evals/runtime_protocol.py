@@ -38,7 +38,8 @@ class RuntimeProtocol:
 QUERY = RuntimeProtocol("query-v2", "answer-v1", "query_checkpoint")
 SUPERVISOR = RuntimeProtocol("supervisor-v1", "answer-v2", "supervisor_sql")
 SUPERVISOR_V2 = RuntimeProtocol("supervisor-v2", "answer-v3", "supervisor_sql")
-SUPERVISOR_PROTOCOLS = (SUPERVISOR, SUPERVISOR_V2)
+SUPERVISOR_V3 = RuntimeProtocol("supervisor-v3", "answer-v3", "supervisor_sql")
+SUPERVISOR_PROTOCOLS = (SUPERVISOR, SUPERVISOR_V2, SUPERVISOR_V3)
 
 
 def protocol_for(snapshot: RuntimeConfigSnapshot) -> RuntimeProtocol:

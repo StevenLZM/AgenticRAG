@@ -170,7 +170,7 @@ async def test_parent_fetch_returns_active_scoped_parent_in_requested_order(
 ) -> None:
     scope = UserScope(user_id="u1")
 
-    evidence = await parent_fetcher.fetch(
+    evidence = await parent_fetcher.fetcher.fetch(
         [parent_fetcher.owner_parent_id], scope
     )
 
@@ -182,7 +182,7 @@ async def test_parent_fetch_fails_closed_on_scope_mismatch(
     parent_fetcher: ParentFetchFixture,
 ) -> None:
     with pytest.raises(ParentScopeViolation):
-        await parent_fetcher.fetch(
+        await parent_fetcher.fetcher.fetch(
             [parent_fetcher.other_user_parent_id], UserScope(user_id="u1")
         )
 
@@ -191,7 +191,7 @@ async def test_parent_fetch_fails_closed_for_inactive_parent(
     parent_fetcher: ParentFetchFixture,
 ) -> None:
     with pytest.raises(ParentScopeViolation):
-        await parent_fetcher.fetch(
+        await parent_fetcher.fetcher.fetch(
             [parent_fetcher.inactive_parent_id], UserScope(user_id="u1")
         )
 

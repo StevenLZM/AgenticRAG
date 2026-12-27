@@ -1,12 +1,12 @@
-"""Fixed tenant-scoped hybrid retrieval graph with explicit degradation."""
+"""Tenant-scoped retrieval with explicit lane selection and degradation."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from time import perf_counter
-from typing import Literal, Protocol, cast, TYPE_CHECKING
+from typing import Literal, Protocol, TypedDict, cast, TYPE_CHECKING
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -24,6 +24,8 @@ from agentic_rag.retrieval.models import (
     EvidenceBatch,
     ParentEvidence,
     RetrievalRequest,
+    RetrievalStrategy,
+    SearchFilter,
     RankedHitRef,
     RetrievalObservation,
     RankedCandidates,
@@ -36,7 +38,20 @@ from agentic_rag.runtime.models import RetrievalBudget, RuntimeConfigSnapshot
 
 
 if TYPE_CHECKING:
+    from agentic_rag.models.contextual import ContextArtifactRef
     from agentic_rag.retrieval.context_evidence import ContextSourceHydrator
+    from agentic_rag.retrieval.models import QueryPlan
+
+
+class _RerankOptions(TypedDict, total=False):
+    protected_query_context: str
+    allow_query_windows: bool
+
+
+class _PlanOutput(TypedDict, total=False):
+    query_plan: QueryPlan
+    query_plan_ref: ContextArtifactRef | None
+    query_plan_hash: str
 
 
 class RerankerPort(Protocol):
@@ -63,6 +78,14 @@ class RetrievalUnavailable(RuntimeError):
         self.failures = dict(failures)
         components = ", ".join(sorted(failures))
         super().__init__(f"all retrieval lanes failed: {components}")
+
+
+def _strategy(state: RetrievalState) -> RetrievalStrategy:
+    # Frozen paired runs compare the same two recall lanes at fixed depths.
+    evaluation = state["snapshot"].evaluation
+    if evaluation is not None and evaluation.retrieval_budget is not None:
+        return "hybrid"
+    return state["request"].strategy
 
 
 def _budget(state: RetrievalState) -> RetrievalBudget:
@@ -99,6 +122,9 @@ class RetrievalService:
     async def retrieve_candidates(
         self, request: RetrievalRequest, scope: UserScope, snapshot: RuntimeConfigSnapshot,
         *, business_context: QueryBusinessContext | None = None,
+        rerank_tail: Callable[
+            [Sequence[ChildHit], Sequence[ChildHit], RetrievalBudget, SearchFilter], list[ChildHit]
+        ] | None = None,
     ) -> RankedCandidates:
         """Stop at rerank; the external evidence stage owns parent hydration."""
         try:
@@ -107,6 +133,20 @@ class RetrievalService:
             )
         except NodeCancelledError as error:
             raise asyncio.CancelledError() from error
+        # A server-side selector may reuse the same scoped fusion pool. Apply
+        # it before freezing the observation, never on the degradation path.
+        if rerank_tail is not None and "reranker" not in state["degraded_components"]:
+            raw = state["reranked_hits"]
+            selected = rerank_tail(
+                raw, state["fused_hits"], _budget(cast(RetrievalState, state)), state["search_filter"]
+            )
+            original_ids = {hit.child_id for hit in raw}
+            state["candidate_counts"] = {
+                **state["candidate_counts"], "cross_encoder_returned": len(raw),
+                "rrf_supplements": sum(h.child_id not in original_ids for h in selected),
+                "reranker": len(selected),
+            }
+            state["reranked_hits"] = selected
         return RankedCandidates(
             query=request.query, hits=tuple(state["reranked_hits"]),
             **_plan_output(state),
@@ -147,9 +187,9 @@ def build_retrieval_graph(
     dependencies: RetrievalDependencies,
     *, candidates_only: bool = False,
 ) -> CompiledStateGraph[RetrievalState, None, RetrievalState, RetrievalState]:
-    """Compile the non-agent-configurable retrieval subgraph.
+    """Compile a server-owned pipeline over the requested recall lanes.
 
-    Dense and BM25 are parallel inside the ``recall`` node.  Their outcomes
+    Hybrid retrieval runs dense and BM25 in parallel. Their outcomes
     are materialized as state values before the deterministic sequential
     stages begin: RRF, rerank, parent selection, scoped hydration, and batch
     construction.
@@ -203,12 +243,16 @@ def build_retrieval_graph(
                 **({"scope_terms": plan.lexical_scope_terms} if plan and plan.lexical_scope_terms else {})
             )
 
-        dense_result, bm25_result = await asyncio.gather(
-            _with_timeout(dense(), dependencies.lane_timeout_seconds),
-            _with_timeout(bm25(), dependencies.lane_timeout_seconds),
+        lanes = {
+            "hybrid": {"dense": dense, "bm25": bm25},
+            "semantic": {"dense": dense},
+            "keyword": {"bm25": bm25},
+        }[_strategy(state)]
+        outcomes = await asyncio.gather(
+            *(_with_timeout(search(), dependencies.lane_timeout_seconds) for search in lanes.values()),
             return_exceptions=True,
         )
-        results = {"dense": dense_result, "bm25": bm25_result}
+        results = dict(zip(lanes, outcomes, strict=True))
         _raise_cancellation_or_control_flow(results)
         _raise_input_errors(results)
 
@@ -270,7 +314,7 @@ def build_retrieval_graph(
     async def cross_encoder(state: RetrievalState) -> dict[str, object]:
         started = perf_counter()
         plan = state.get("query_plan")
-        options = {}
+        options: _RerankOptions = {}
         if plan and plan.protected_query_context:
             options["protected_query_context"] = plan.protected_query_context
         if plan and not plan.allow_query_windows:
@@ -331,12 +375,6 @@ def build_retrieval_graph(
 
     async def evidence_batch(state: RetrievalState) -> dict[str, object]:
         started = perf_counter()
-        stage_hits: dict[Literal["dense", "bm25", "rrf", "rerank"], list[ChildHit]] = {
-            "dense": state.get("dense_hits", []),
-            "bm25": state.get("bm25_hits", []),
-            "rrf": state.get("fused_hits", []),
-            "rerank": state.get("reranked_hits", []),
-        }
         from agentic_rag.models.contextual import SupportingContext
         supporting = SupportingContext()
         selected_hits = [h for p in state["hydrated_parents"] for h in p.child_hits]
@@ -351,20 +389,7 @@ def build_retrieval_graph(
             supporting_context=supporting,
             degraded_components=state["degraded_components"],
             document_ids=state["request"].document_ids,
-            observation=RetrievalObservation(
-                user_id=state["scope"].user_id,
-                snapshot_id=state["snapshot"].snapshot_id,
-                index_generation=state["snapshot"].index_generation,
-                stages={name: tuple(RankedHitRef(
-                    child_id=hit.child_id, parent_id=hit.parent_id, user_id=hit.user_id,
-                    document_id=hit.document_id, document_version_id=hit.document_version_id,
-                    retrieval_score=hit.retrieval_score, rrf_score=hit.rrf_score, rerank_score=hit.rerank_score,
-                ) for hit in hits) for name, hits in stage_hits.items()},
-                selected_parent_ids=tuple(p.parent_id for p in state["selected_parents"]),
-                hydrated_parent_ids=tuple(p.parent_id for p in state["hydrated_parents"]),
-                candidate_budget=_budget(state).model_dump(), timings_ms=state["timings_ms"],
-                candidate_counts=state["candidate_counts"],
-            ),
+            observation=_observation(state),
         )
         return _stage_update(state, "evidence_batch", started, evidence_batch=batch)
 
@@ -408,7 +433,9 @@ def _observation(state: RetrievalState) -> RetrievalObservation:
             retrieval_score=hit.retrieval_score, rrf_score=hit.rrf_score,
             rerank_score=hit.rerank_score,
         ) for hit in hits) for name, hits in stages.items()},
-        selected_parent_ids=(), hydrated_parent_ids=(),
+        strategy=_strategy(state),
+        selected_parent_ids=tuple(p.parent_id for p in state.get("selected_parents", [])),
+        hydrated_parent_ids=tuple(p.parent_id for p in state.get("hydrated_parents", [])),
         candidate_budget=_budget(state).model_dump(),
         timings_ms=state["timings_ms"], candidate_counts=state["candidate_counts"],
     )
@@ -469,5 +496,7 @@ def _stage_update(
     return update
 
 
-def _plan_output(state: Mapping[str, object]) -> dict[str, object]:
-    return {key: state[key] for key in ("query_plan", "query_plan_ref", "query_plan_hash") if key in state}
+def _plan_output(state: Mapping[str, object]) -> _PlanOutput:
+    return cast(_PlanOutput, {
+        key: state[key] for key in ("query_plan", "query_plan_ref", "query_plan_hash") if key in state
+    })

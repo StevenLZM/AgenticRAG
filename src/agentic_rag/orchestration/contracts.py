@@ -28,7 +28,7 @@ class Criterion(Contract):
 
 class OutputContract(Contract):
     schema_name: Literal["retrieval.v1", "analysis.v1"]
-    max_items: int = Field(default=16, ge=1, le=32, description="Maximum individual findings, including one executor-generated finding per calculation. This counts findings plus calculations, not reports or companies. Prefer the default unless an explicitly smaller output is required.")
+    max_items: int = Field(default=16, ge=1, le=32, description="Maximum individual findings, including one executor-generated finding per calculation. Count findings plus calculations. Prefer the default unless an explicitly smaller output is required.")
 
 
 class ToolGuidance(Contract):
@@ -82,10 +82,13 @@ class TaskSpec(Contract):
     dependencies: tuple[TaskDependency, ...] = Field(default=(), max_length=16)
     budget: TaskBudget = Field(default_factory=TaskBudget)
     required_for_answer: bool = True
+    calculation_required: bool = Field(default=False, exclude_if=lambda v: not v)
 
     @model_validator(mode="after")
     def role_boundary(self) -> "TaskSpec":
         allowed = {"retrieve"} if self.agent_type == "retrieval" else {"read_evidence", "calculate"}
+        if self.calculation_required and (self.agent_type != "analysis" or "calculate" not in self.tools.allowed):
+            raise ValueError("only an analysis with calculator access can require a computation")
         if not set(self.tools.allowed) <= allowed:
             raise ValueError("tools exceed the server-owned agent role")
         if self.output.schema_name != f"{self.agent_type}.v1":
@@ -178,6 +181,7 @@ class PreparedBundle(Contract):
     candidate_map: dict[str, tuple[str, ...]]
     uncovered_criteria: tuple[str, ...] = ()
     parent_observations: tuple[ParentObservation, ...] = ()
+    # Read-only compatibility for previously hashed evidence snapshots.
     policy_support: dict[str, tuple[str, ...]] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
@@ -202,7 +206,15 @@ class CriterionCoverage(Contract):
     explanation: str = Field(default="", max_length=2000)
 
 
+class ContextLink(Contract):
+    evidence_ref: Key
+    context_refs: tuple[Key, ...] = Field(min_length=1, max_length=16)
+
+
 class GradeResult(Contract):
+    context_links: tuple[ContextLink, ...] = Field(default=(), max_length=32,
+        description="Bind evidence that needs separate scope or headings to those supporting passages in the same document version.")
+    requires_calculation: bool = Field(default=False, description="The user goal requires deriving a number from inputs, even if this retrieval criterion is already covered.")
     bundle_hash: str
     decision: Literal["sufficient", "insufficient", "conflict", "clarification_required"]
     coverage: tuple[CriterionCoverage, ...] = Field(max_length=32)

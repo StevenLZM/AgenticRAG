@@ -99,7 +99,8 @@ async def freeze_answer(db: AsyncSession, run: dict[str, Any], *, mode: str = "f
                       "seq": 0, "text": "", "status": "frozen", "faithfulness": "pending"}
     data["phase"] = "answering"
     await cancel_outstanding(db, run["id"])
-    if (mode == "partial" and data["snapshot"].get("answer_protocol_version") == "answer-v3"
+    if (mode == "partial" and (data["snapshot"].get("answer_protocol_version") == "answer-v3"
+                               or data.get("requires_calculation")) and not clarification
             and not frozen_input["evidence"] and not frozen_input["analyses"]):
         from agentic_rag.orchestration.streaming import publish_insufficient
         await publish_insufficient(db, run)
@@ -137,6 +138,11 @@ async def _grounded_input(db: AsyncSession, data: dict[str, Any], mode: str, cla
         grade = GradeResult.model_validate(grade_raw)
         bundle_raw = (await db.execute(select(schema.results.c.payload).where(schema.results.c.id == accepted["bundle_ref"]))).scalar_one()
         bundle = PreparedBundle.model_validate(bundle_raw)
+        from agentic_rag.orchestration.assessment import validate_grade
+        validate_grade(grade, bundle)
+        support = dict(bundle.policy_support)  # Old immutable bundles can carry pre-bound context.
+        for link in grade.context_links:
+            support[link.evidence_ref] = tuple(dict.fromkeys((*support.get(link.evidence_ref, ()), *link.context_refs)))
         allowed = {ref for c in grade.coverage if c.status == "supported" for ref in c.evidence_refs}
         if (mode == "full" and data["snapshot"].get("answer_protocol_version") == "answer-v3"
                 and accepted["acceptance"] == "accepted"):
@@ -144,11 +150,11 @@ async def _grounded_input(db: AsyncSession, data: dict[str, Any], mode: str, cla
             for coverage in grade.coverage:
                 if coverage.criterion_id in required and coverage.status == "supported":
                     # A scope citation alone cannot substantiate a clause.
-                    scopes = {dep for ref in coverage.evidence_refs for dep in bundle.policy_support.get(ref, ())}
-                    refs = sorted(set(coverage.evidence_refs) - scopes)
+                    scopes = {dep for ref in coverage.evidence_refs for dep in support.get(ref, ())}
+                    refs = sorted((set(coverage.evidence_refs) - scopes) or coverage.evidence_refs)
                     if refs and refs not in citation_groups:
                         citation_groups.append(refs)
-        for body_id, dependencies in (*packed_support_links(bundle.packed).items(), *bundle.policy_support.items()):
+        for body_id, dependencies in (*packed_support_links(bundle.packed).items(), *support.items()):
             if body_id in allowed:
                 links[body_id] = tuple(dict.fromkeys((*links.get(body_id, ()), *dependencies)))
         allowed = expand_support_ids(allowed, links)
@@ -187,7 +193,10 @@ async def _grounded_input(db: AsyncSession, data: dict[str, Any], mode: str, cla
                     raise ValueError("analysis is based on superseded dependencies")
                 limitations.append({"missing_analysis": key, "reason": "superseded_dependencies"})
                 continue
-            raw = (await db.execute(select(schema.results.c.payload).where(schema.results.c.id == task["analysis_result_ref"]))).scalar_one()
+            row = (await db.execute(select(schema.results).where(schema.results.c.id == task["analysis_result_ref"]))).mappings().one()
+            raw = row["payload"]
+            if row["stage"] != "analysis" or row["content_hash"] != content_hash(raw):
+                raise ValueError("analysis result identity or hash changed")
             report = {k: v for k, v in raw.items() if k in ("status", "findings", "calculations", "gaps")}
             analyses.append({"task_key": key, "result_ref": task["analysis_result_ref"], "assessment_ref": task["accepted_ref"], "result": report})
         elif task["spec"]["required_for_answer"] and task["acceptance"] != "accepted":
@@ -200,17 +209,16 @@ async def _grounded_input(db: AsyncSession, data: dict[str, Any], mode: str, cla
     if data["snapshot"].get("answer_protocol_version") == "answer-v3":
         for report in analyses:
             result = report["result"]
-            if not any(c["id"] == "policy-difference" and c["operation"] == "difference"
-                       for c in result["calculations"]):
-                continue
-            # The executor binds each amount and its applicability paragraph.
-            # A single citation to either one cannot substantiate the pair.
-            for finding in result["findings"]:
-                if finding["kind"] == "calculation" and "policy-difference" in finding["calculation_refs"]:
-                    for ref in finding["evidence_refs"]:
-                        if ref != "query" and [ref] not in citation_groups:
-                            citation_groups.append([ref])
-    return {"question": data.get("resolved_question", data["question"]), "mode": "clarification" if clarification else mode,
+            calculation_refs = {r for f in result["findings"] if f.get("kind") == "calculation" for r in f["evidence_refs"]}
+            calculation_refs.update(o["evidence_ref"] for c in result["calculations"] for o in c.get("operands", []))
+            for ref in sorted(calculation_refs - {"query"}):
+                if ref not in {item["evidence_id"] for item in selected}:
+                    raise ValueError("calculation cannot outlive its source")
+                if [ref] not in citation_groups:
+                    citation_groups.append([ref])
+    resolved = data.get("resolved_question", data["question"])
+    return {"question": data["question"], "mode": "clarification" if clarification else mode,
+                    **({"resolved_question": resolved} if resolved != data["question"] else {}),
                     **({"required_citation_groups": citation_groups} if citation_groups else {}),
                     "clarification": clarification, "evidence": selected, "analyses": analyses,
                     "assessments": assessments, "limitations": limitations,

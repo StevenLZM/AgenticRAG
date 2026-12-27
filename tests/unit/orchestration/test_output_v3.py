@@ -27,7 +27,7 @@ def test_api_bootstrap_uses_supervisor_when_runtime_snapshot_not_injected():
                         deepseek_base_url="http://localhost", qwen_embedding_base_url="http://localhost")
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(container=SimpleNamespace(settings=settings))))
     snapshot = runtime_snapshot(request)
-    assert snapshot.graph_version == snapshot.orchestration_version == "supervisor-v2"
+    assert snapshot.graph_version == snapshot.orchestration_version == "supervisor-v3"
     assert snapshot.answer_protocol_version == "answer-v3"
 
 

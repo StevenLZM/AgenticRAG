@@ -48,7 +48,7 @@
   }
   function answerPresentation(run) {
     if (["answer-v2", "answer-v3"].includes(run?.answer_protocol_version) && run.answer?.protocol_version === run.answer_protocol_version && typeof run.answer.text === "string") {
-      const labels = { pending: "答案核验中", passed: "答案核验通过", failed: "答案核验未通过，请核对依据", unavailable: "答案核验不可用" };
+      const labels = { unreviewed: "未进行独立语义复核", pending: "答案核验中", passed: "答案核验通过", failed: "答案核验未通过，请核对依据", unavailable: "答案核验不可用" };
       const stream = run.answer.stream_status;
       if (run.answer_protocol_version === "answer-v3" && !["interrupted", "cancelled"].includes(stream)) {
         if (["chat", "clarification"].includes(run.answer.mode))

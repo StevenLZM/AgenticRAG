@@ -105,15 +105,15 @@ class CoordinationStore:
                     )},
                     "answer": None,
                 }
-                tool_mode = snapshot.orchestration_version == "supervisor-v2"
+                tool_mode = snapshot.orchestration_version in ("supervisor-v2", "supervisor-v3")
                 if tool_mode:
-                    from agentic_rag.orchestration.lookup_constraints import needs_analysis, resolve_followup
-                    resolved = resolve_followup(question, history)
-                    data.update(resolved_question=resolved, phase="deciding", decision_count=1, history=list(history),
+                    data.update(resolved_question=question, phase="deciding", decision_count=1, history=list(history),
                                 tool_calls=[], todos=[], todo_revision=0,
-                                requires_analysis=needs_analysis(resolved))
+                                requires_analysis=False, requires_calculation=False)
+                if snapshot.orchestration_version == "supervisor-v3":
+                    data["react"] = {"sources": {}, "waiting": {}, "notes": [], "attempts": 0}
                 if self.query_compiler is not None:
-                    business = await self.query_compiler.freeze(data.get("resolved_question", question), UserScope(user_id=user_id), task_intent_ref=run_id)
+                    business = await self.query_compiler.freeze(question, UserScope(user_id=user_id), task_intent_ref=run_id)
                     data["business_context"] = business.model_dump(mode="json")
                 if expired:
                     data["termination_reason"] = "deadline"
@@ -266,7 +266,7 @@ class CoordinationStore:
             if claim.stage == "grade":
                 from agentic_rag.orchestration.assessment import constrain_sources
                 payload = await constrain_sources(db, run, item, payload)
-            if claim.stage == "retrieval":
+            if claim.stage == "retrieval" and "react" not in run["data"]:
                 result = CandidateResult.model_validate(payload)
                 key = item["payload"]["task_key"]
                 task = run["data"]["tasks"][key]
@@ -294,7 +294,7 @@ class CoordinationStore:
             if claim.stage in ("prepare", "grade"):
                 from agentic_rag.orchestration.assessment import complete_evidence_stage
                 await complete_evidence_stage(db, run, item, result_id, payload)
-            if claim.stage in ("analysis", "analysis_grade"):
+            if claim.stage in ("analysis", "analysis_grade") and "react" not in run["data"]:
                 from agentic_rag.orchestration.analysis_assessment import complete_analysis
                 await complete_analysis(db, run, item, result_id, payload)
             await db.execute(update(schema.work_items).where(schema.work_items.c.id == claim.work_id).values(

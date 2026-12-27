@@ -1,51 +1,83 @@
 # Supervisor / Retrieval / Analysis 运行说明
 
-参见[优化复盘与五题评测记录](reviews/2026-12-27-supervisor-optimization.md)，了解从 QueryGraph 到 Supervisor v2 的设计取舍、故障案例与回归验证方法。
+参见[自主决策重构报告](supervisor-autonomy-refactor.md)与[真实模型配对测评](supervisor-autonomy-evaluation.md)。[原五题优化复盘](reviews/2026-12-27-supervisor-optimization.md)记录了旧实现和历史分数。
 
-## 默认运行时 Supervisor v2
+## 默认运行时 Supervisor v3
 
-新建请求默认使用 `supervisor-v2` 和 `answer-v3`。API 把模型、工具指纹、协议和审核时限固定在 Run 快照中。Coordinator 在 SQL 写入第一项 `supervisor` 工作，主模型通过结构化 JSON 选择工具。新请求不创建 `route` 工作项，不加载 QueryGraph。结果中的 `route` 仅供观测。
+`supervisor-v3` 使用原生工具调用，沿用 `answer-v3` 响应结构。主模型与轻量模型默认均为 `deepseek-flash`。下方链接的配对实验在本次模型切换前完成，历史结果仅适用于报告中冻结的模型组合。新配置会把策略与工具 schema 指纹、模型、检索配置和运行时版本写入快照。持久化的 v1、v2 任务仍走各自的旧执行器。详见[重构和配对测评](supervisor-react-evaluation.md)。
 
 ```mermaid
 flowchart TD
-    Q[本轮问题与授权会话历史] --> S[Supervisor 主模型]
-    S -->|chat| P[直接发布纯聊天]
-    S -->|fast_retrieval| F[授权检索与证据准备]
-    F --> G[轻量证据审核]
-    G -->|缺口或只观察| S
-    G -->|已授权收尾且证据充分| A[冻结输入并流式回答]
-    S -->|todo_write| T[版本化计划]
-    T -->|同批| W
-    S -->|spawn_agents| W[并行检索与依赖分析]
-    W --> V[轻量证据审核与分析复核]
-    V --> S
-    S -->|finish| A
-    A --> R[轻量忠实性审核与引用校验]
+    Q[用户问题与授权历史] --> S[模型读取可用工具与本轮来源]
+    S -->|独立调用| T[检索 / 文档内查阅 / 算术 / 子任务]
+    S -->|可选| P[更新计划]
+    P --> S
+    T --> A[Worker 检查参数、权限与资源预算]
+    A --> O[SQL 保存结果或错误]
+    O --> J[按调用顺序汇合本批结果]
+    J --> S
+    S -->|自然结束或询问用户| F[复核来源访问权限并解析引用]
+    F --> R[提交回答与可重放事件]
 ```
 
-| 操作 | 执行与等待边界 |
+- [工具和提示](../src/agentic_rag/orchestration/react_tools.py)由服务端提供。模型可以随时选择工具、委派子任务、调整计划或直接回答。一次可提出多个操作，依赖前次结果的调用留到下一轮。模型不必填写工作项 ID、哈希、任务 DAG、操作数引句和验收条件。
+- `search_knowledge` 可用混合、关键词、语义检索。正式评估固定召回预算时仍按原配置强制双通道。`read_document` 使用短编号限定文档再查阅相关片段，无法整篇导出。`spawn_agent` 可委派检索规划或已有资料分析，后者的建议不会注册为事实来源。`todo_write` 替换当前计划。`ask_user` 提交具体澄清。检索失败和未命中保留区别。
+- `calculate` 接受十进制四则表达式和可选来源编号，使用受限语法与有理数中间值，无动态代码执行。服务端检查提供的编号是否存在，保留工具结果。数字的选取、单位与推导语义由模型负责，允许不调用工具。当前没有通用 SQL 或任意文件读取能力。
+- [事务循环](../src/agentic_rag/orchestration/react_loop.py)保留 SQL、Inbox、Outbox、租约和持久化预算。最多 50 轮，最后一轮只给出答案。全局上限包括 24 次检索、256 次模型请求、1,048,576 个输出 token，实际执行仍受剩余时间和并发上限限制。上下文保留至多 64,000 字符的已注册原文和最近 48 次工具回执。
+- 每次提交模型上下文前、发布前与读取回答时检查来源权限。仅注册原文可生成有效引用，过滤未知编号。没有强制的证据充分性裁决、分析复审、独立语义终审或派生数字发布门槛。工具使用后的知识回答标记为 `unreviewed`，无资料的普通对话或直接澄清标记为 `not_applicable`。正文在模型自然结束且完成权限复核后写入事件，支持按序回放。客户端必须兼容新增状态。
+
+## 兼容运行时 Supervisor v2
+
+显式选择旧版时采用 `supervisor-v2` 与 `answer-v3`。API 固定模型、工具指纹、协议和审核时限，Coordinator 写入首个 `supervisor` 工作项。主模型使用一次结构化决策理解目标并选择行动。默认路径没有独立的分类调用和 QueryGraph 工作项。结果中的 `route` 用于观测。
+
+```mermaid
+flowchart TD
+    Q[原问题、授权历史与业务上下文] --> S[Supervisor 读取进度、证据摘要、反馈与余额]
+    S -->|chat 或 clarify| P[检查直接回复边界并结束]
+    S -->|fast_retrieval| F[按所选策略执行授权检索]
+    S -->|todo_write 或 spawn_agents| T[校验计划修订号、权限、预算与依赖]
+    T -->|拒绝并反馈| S
+    T --> R[并行检索或对缺口续查]
+    R --> G[回源、打包、证据审核]
+    F --> G
+    G -->|得到授权且已充分| A[冻结完整或部分输入]
+    G -->|缺失、冲突或待决策| S
+    G -->|依赖已接纳| D[分析原文、表格和规则]
+    T -->|只需本轮输入| D
+    D --> C[按需验证操作数、计算、落库复算、语义复核]
+    C --> S
+    S -->|finish| A
+    A -->|缺必要计算或无可用证据| L[说明限制]
+    A -->|有依据的回答| V[私有草稿、终审与确定性校验]
+    V -->|通过| O[公开正文和引用]
+    V -->|不通过或超时| L
+```
+
+| 操作 | 可用范围与执行约束 |
 | --- | --- |
-| `chat` | 只发布主模型生成的纯聊天内容。无检索、二次改写或文档审核。澄清是独立终止操作。 |
-| `fast_retrieval` | 每次分配独立证据组，最多两次不同查询。默认 `observe`。单事实查询授权 `on_sufficient=finish` 后，证据充分且无分析义务时直接进入 Answer。不会把查数交给聊天。 |
-| `todo_write` | 服务端绑定决策快照的修订号，落库前复核输入哈希和修订号。与 `spawn_agents` 同批提交时从任务的 `depends_on` 补齐空的 `blocked_by`。显式依赖冲突、环或过期决策不能改写计划。 |
-| `spawn_agents` | 支持派发检索、依赖分析、计算模板与检索补差。只有分析执行失败、依赖未变且预算允许时，模型才能选择 `retry_analysis`，同输入最多重试一次。检索证据重用须由新任务复核。 |
-| `finish` | 完整回答受证据、计算与依赖版本约束。空的部分回答直接说明缺口，标为 `unavailable`。仅转换本轮用户提供的文本时使用 `user_input`，不背书事实。 |
+| `chat` / `clarify` | 纯聊天不能带数值或引用，也不能覆盖已有工具工作。澄清须提出问题。检索后只发布无原文的通用澄清问句，以免绕过授权复核。直接回复没有文档背书。 |
+| `fast_retrieval` | 计划派发前最多两次，不能重复同一查询与策略。可选 `hybrid`、`keyword` 或 `semantic`。默认 `observe` 回到主模型。选择 `on_sufficient=finish` 时仍须通过证据审核，且不能跳过分析义务。 |
+| `todo_write` | 可单独写进度，也可与 `spawn_agents` 原子提交。服务器绑定修订号。同批任务用相同 key，空的 `blocked_by` 由任务依赖补齐。过期、冲突或循环计划整批拒绝。 |
+| `spawn_agents` | `create` 允许独立检索、共享评审组、指定验收项及依赖分析。检索之间的多跳通过后续决策完成。用 `reuse_fast` 复审快查材料，`continue` 续派缺口成员。只有符合条件的失败分析才显示 `retry_analysis`，最多再试一次，可追加已接纳的独立检索结果，保留原依赖和既有消耗。 |
+| `finish` | `full` 要求完成计划且具备有效依据。 `partial` 限于可核实部分并披露遗漏。无可用依据或必要计算未完成时给出限制。 `user_input` 仅转换本轮输入，不可引入引用或新数字。 |
 
-### 跨年度住宿报销差额
+### 决策和数据边界
 
-对于主体明确、比较两年每人每晚住宿报销上限的绝对增量问题，计算模板从每个年度已审核的引用中分别读取金额和适用条款。每年两段原文须来自同一文档版本，适用主体、地点、人员类别、含税口径和计量单位须可比。当前解析器支持明确写出当年 1 月 1 日起执行、按人按晚计价的整数元标准。遇到缺失、歧义或不兼容的原文，返回证据缺口。其他指标、比例及复杂问法保留通用分析路径。
+- v2 初始 `requires_analysis` 和 `requires_calculation` 均为假。已提交的模型决策、分析任务和证据审核可以增加义务。纯分析不强制做算术。已确认的计算要求不可由下一轮省略字段来撤销。
+- 首次决策可用 `resolved_question` 消解追问。启用上下文时，确认引用只接受未截断的用户历史原文，保留本轮明确条件。历史回答不能提供计算操作数。评测显式指定检索预算时，实际通道以该预算为准。
+- 模型选择指标、表格单元、可比条件、公式和参数。证据 ID 唯一时服务端自动绑定来源哈希，歧义时要求显式绑定。程序验证授权、原文引句、数值、版本、依赖结果与单位运算，记录算式并重新计算。公式使用 `v0` 起的操作数和四则运算，每个常数也须绑定出处。只使用证据包内可追溯的表格与原文，不执行任意 SQL 或代码。
+- 每个 Run 上限为 8 次决策、24 项任务、24 次查询和 16 次组评审。任务还有单独的轮次、调用数和输出上限。模型选工具前可以看到余额，入库时再次核查。主模型与轻量审核默认均使用 `deepseek-flash`。每阶段 `AGENTIC_RAG_SUPERVISOR_REVIEW_TIMEOUT_SECONDS` 默认为 15 秒，含网关请求、重试和格式修复，并受全局期限约束。
+- Supervisor v2 的知识回答先在服务端完成草稿，终审通过后再发布 SSE 正文。首字时间包含审核。失败或超时时只显示限制说明。观察 `faithfulness`、任务评审、工具拒绝原因及最终来源，不能只看 Run 的完成状态。
 
-执行器按问题指定的比较方向用 `SafeCalculator` 求差。SQL 接收时按绑定的审核结果重新构造计算和引用，之后仍须通过轻量分析复核和答案终审。回答需分别引用两年的金额与适用范围。同输入分析重试耗尽且已无其他待办或证据缺口时，协调器直接收尾。v2 的显式计算问题若缺少有效计算结果，在流式输出前返回未核验提示，不允许回答模型自行计算。
+### 升级与回切
 
-默认主模型为 `deepseek-v4-pro`，证据审核、分析复核和最终忠实性审核统一使用 `AGENTIC_RAG_LIGHT_MODEL`，默认 `deepseek-v4-flash`。每个审核阶段的网关请求含重试与格式修复共享 `AGENTIC_RAG_SUPERVISOR_REVIEW_TIMEOUT_SECONDS`，默认 15 秒，且不超过全局剩余时限。排队和其他阶段另计。终审超时保留已输出的正文，标记未核验。简单查数在一次通过时共两次主模型和两次轻量模型调用，不含检索服务与离线评测裁判。
+按[本地运行手册](local-operations.md)启动。此次改动沿用 SQL 表和现有索引格式。工具 schema、提示词和实现指纹有变，请停止旧版本接收新请求，保留旧版本整套 Worker 排空在途 Run，随后统一切换 API、Coordinator 和所有角色。不要让不同版本竞争同一批旧任务。旧结果可按旧字段读取，已消耗额度不会重置。旧专用操作不能在新进程中重新执行。保留旧快照和旧部署用于恢复或回切。
 
-SQL 仍负责租约、预算、Inbox、Outbox、结果和 SSE 重放。新旧版本按快照区分。每轮重新取证，明确的仅年份追问可从同会话上一条用户问题替换年份。工具化不要求重建索引或新增表，部署仍需已有的 Supervisor 及当前上下文迁移。
+旧索引仍可检索。启用了 `context-v1` 时，若需按新抽取和复核提示词更新历史标注，应另建 generation、验证后切换，避免新旧标注混用。仅切换 Worker 不会修订已入库的上下文。
 
-旧索引上的单主体、单年制度查询，在授权父块回填后、证据打包前核对本轮问题与原文里的肯定适用条款。只处理单批、单目标且无显式文档选择或上下文计划的请求。按文档 ID 和版本关联范围段与条款，保留多个匹配版本。没有明确匹配或同一版有多条适用范围时交由原审核流程处理。绑定后的正文和适用范围须一起引用，打包丢失关键片段时视为证据不足。此步骤不改变召回 Top-K、权限或索引，也不提供通用的公司年度目录。
+回切逐阶段审核可设置 `AGENTIC_RAG_SUPERVISOR_VERSION=supervisor-v2`。也可显式选择 `supervisor-v1`，或设置 `AGENTIC_RAG_SUPERVISOR_ENABLED=false` 并运行旧 Query Worker。旧图外部 MCP、动态工具发现与 Mem0 自动召回和写回仍需旧入口。版本开关不会恢复本次删除的业务逻辑。
 
-启动命令见[本地运行手册](local-operations.md)。保留上一部署用于排空旧 Run。回切新请求可将 `AGENTIC_RAG_SUPERVISOR_VERSION` 改为 `supervisor-v1`，或显式设置 `AGENTIC_RAG_SUPERVISOR_ENABLED=false` 并运行旧 Query Worker。不要把旧 checkpoint 交给不同源码指纹的进程。新版四个工具尚未迁入旧图的外部 MCP、动态工具发现和 Mem0 自动召回与写回。依赖这些功能的环境应保留旧入口至等价验证结束。独立的记忆服务和历史存储不受此开关删除。
-
-可从 [工具定义](../src/agentic_rag/orchestration/supervisor_tools.py)、[事务派发](../src/agentic_rag/orchestration/tool_dispatch.py)、[回归用例](../tests/unit/orchestration/test_tool_supervisor.py) 和 [SQL 评测轨迹](../evals/supervisor_trace.py) 查验行为。
+可从[工具定义](../src/agentic_rag/orchestration/supervisor_tools.py)、[事务派发](../src/agentic_rag/orchestration/tool_dispatch.py)、[计算校验](../src/agentic_rag/orchestration/calculations.py)、[输出发布](../src/agentic_rag/orchestration/streaming.py)与[评测轨迹](../evals/supervisor_trace.py)查验实现。
 
 ## 旧版 Supervisor v1 和共享 SQL 基础设施
 
@@ -156,7 +188,7 @@ API 沿用 `/v1/query-runs/{run_id}` 和 `/v1/query-runs/{run_id}/events`，按 
 
 `faithfulness` 独立取值为 `pending/passed/failed/unavailable`；正文生成完成时先进入 finalizing，审核完成或明确不可用后结束。新答案不伪造旧协议的 `audited=true`。完整流的最终状态为 completed 也可能对应 faithfulness=failed，界面必须保留该质量状态。
 
-必需的 Analysis 未被接纳，或因最终上下文预算被遗漏时，模型评分器的 `passed` 也不能使答案通过：确定性规则将其降为 `unavailable`；已有 `failed` 保持失败。流式正文仍是待验证文本，不能把收到 delta 当作计算已通过验证。
+必需的 Analysis 未被接纳，或因最终上下文预算被遗漏时，模型评分器的 `passed` 也不能使答案通过：确定性规则将其降为 `unavailable`；已有 `failed` 保持失败。此前已经公开的旧流无法撤回。Supervisor v2 的知识回答须待终审完成才发送正文，失败时发布的 delta 仅包含限制说明。
 
 分析结论和最终答案还检查新增十进制数字：数值须来自授权证据正文/标题、原始问题或已验证计算。分析阶段的错误进入已有的一次结构修复；最终质量阶段发现无依据数字时，不能提交 `passed`。支持十进制四舍五入、规范千位分隔符和省略整数部分的小数，排除引用 ID 和列表/标题编号。此规则补充模型语义评估，不证明数字与实体、单位、公式的归属正确，也不解析中文数字。没有 `calculate` 权限的任务在结构验证时同样不能调用计算器。
 
@@ -168,7 +200,7 @@ API 沿用 `/v1/query-runs/{run_id}` 和 `/v1/query-runs/{run_id}/events`，按 
 - 剩余一次模型额度仍可执行一次调用，但禁止未预留的修复或重试；流式正文只预留一次实际调用。可确认的修复用量正常结算，失败和崩溃保守保留预留。
 - Redis 不可用：执行/结果仍可由 SQL 扫描恢复，待恢复后重发通知。不要手工把通知 ACK 当成任务完成。
 - 正文 Worker 丢失、取消或 provider 中断：保留已提交前缀，标记中断/取消，不把重新生成的文本拼到原 epoch。
-- 只有质量阶段丢失或到期：保留完整正文，质量标记 unavailable。
+- 质量阶段丢失或到期时标记 unavailable。旧流保留已公开正文，Supervisor v2 丢弃未公开草稿，记录草稿哈希并显示限制。
 
 数据库中 `work_items.stage/status/owner/lease_token/lease_until/attempt_count`、结果哈希、组快照、Run budget 与 Inbox 游标可用于排查。日志只记录阶段、工作 ID 和异常类型，不打印凭据或完整候选正文。当前实现逐 delta 持久化；高并发下的批量提交和性能调优尚需压测。
 

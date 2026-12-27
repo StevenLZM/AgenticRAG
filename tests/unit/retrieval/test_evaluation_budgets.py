@@ -36,3 +36,23 @@ async def test_cross_encoder_configured_cap_accepts_50_inputs():
         assert result.hits[0].child_id == "49"
     finally:
         await scorer.aclose()
+
+
+async def test_frozen_evaluation_budget_pins_both_lanes_and_limits():
+    deps = RetrievalDependencies(
+        embedding=FakeEmbedding(), vector=FakeVector([hit("dense")]),
+        lexical=FakeLexical([hit("bm25", lane="bm25")]),
+        reranker=FakeReranker(), parent_fetcher=FakeParentFetcher(),
+    )
+    budget = RetrievalBudget(dense_k=50, bm25_k=60)
+    evaluation = EvaluationMetadata(
+        session_id="e", dataset_sha256="a" * 64, corpus_snapshot_id="b" * 64,
+        retrieval_budget=budget,
+    )
+    request = REQUEST.model_copy(update={"strategy": "keyword", "top_k_override": 1})
+    result = await RetrievalService(deps).retrieve_candidates(
+        request, SCOPE, SNAPSHOT.model_copy(update={"evaluation": evaluation}),
+    )
+    assert result.observation.strategy == "hybrid"
+    assert deps.vector.calls[0][2] == 50
+    assert deps.lexical.calls[0][2] == 60

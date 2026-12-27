@@ -18,7 +18,7 @@ from agentic_rag.observability.logging import emit_degradation
 from agentic_rag.memory.service import MemoryService
 from agentic_rag.models.schemas import RouteAssessment, RouteDecision
 from agentic_rag.query.routing_policy import RuntimeCapabilities, decide_route, policy_update, technical_failure
-from agentic_rag.query.state import QueryState, question_from_state, scope_from_state, snapshot_from_state
+from agentic_rag.query.state import QueryState, planning_context, question_from_state, scope_from_state, snapshot_from_state
 from agentic_rag.runtime.model_gateway import (
     ModelCall,
     ModelGateway,
@@ -98,7 +98,7 @@ async def route_query(state: QueryState, gateway: ModelGateway, *, capabilities:
             {
                 "role": "user",
                 "content": json.dumps(
-                    {"question": question, "memory_context": context,
+                    {"question": question, "memory_context": context, **planning_context(state),
                      **({"routing_context": state.get("routing_context", {})} if capabilities is not None else {})},
                     ensure_ascii=False,
                     separators=(",", ":"),

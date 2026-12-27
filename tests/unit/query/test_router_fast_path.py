@@ -273,7 +273,7 @@ async def test_fast_path_degrades_to_research_when_all_retrieval_is_unavailable(
     assert update["errors"][0]["code"] == "fast_retrieval_unavailable"
 
 
-async def test_deepseek_route_and_legacy_fast_query_keep_the_explicit_company():
+async def test_deepseek_route_passes_model_normalized_query_without_rewriting():
     from agentic_rag.models.schemas import EvidenceGrade
     from agentic_rag.query.fast_rag import FastRagDependencies, run_fast_rag
     from agentic_rag.query.router import route_query
@@ -285,5 +285,5 @@ async def test_deepseek_route_and_legacy_fast_query_keep_the_explicit_company():
     state.update(await route_query(state, gateway))
     retrieval = FakeRetrieval()
     await run_fast_rag(state, FastRagDependencies(retrieval, EvidenceBuilder(), FakeGrader(EvidenceGrade(decision="sufficient"))))
-    assert retrieval.calls[0][0].query == "远航物流公司 培训标准"
+    assert retrieval.calls[0][0].query == "培训标准"
     assert gateway.calls[0][0].thinking == "disabled"

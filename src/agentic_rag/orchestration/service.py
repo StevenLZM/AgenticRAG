@@ -21,7 +21,7 @@ from agentic_rag.runtime.models import RuntimeConfigSnapshot
 
 log = logging.getLogger(__name__)
 LISTENER_GROUP = "supervisor-reception-v1"
-SUPERVISOR_VERSIONS = ("supervisor-v1", "supervisor-v2")
+SUPERVISOR_VERSIONS = ("supervisor-v1", "supervisor-v2", "supervisor-v3")
 
 
 async def check_schema(engine: Any) -> None:
@@ -62,7 +62,7 @@ class CoordinationService:
         snapshot = RuntimeConfigSnapshot.model_validate(row["runtime_config_snapshot"])
         deadline = utc(row["created_at"]) + timedelta(seconds=snapshot.query_run_timeout_seconds)
         history: tuple[dict[str, Any], ...] = ()
-        if snapshot.orchestration_version == "supervisor-v2" and snapshot.evaluation is None and row["thread_id"]:
+        if snapshot.orchestration_version in ("supervisor-v2", "supervisor-v3") and snapshot.evaluation is None and row["thread_id"]:
             # Freeze public dialogue once on admission, without retrieving
             # memories or copying prior evidence into the new Run.
             try:

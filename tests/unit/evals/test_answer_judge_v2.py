@@ -122,13 +122,29 @@ def test_hard_wrong_field_and_budget_limit_never_pass():
     assert evaluate_task_success(case, "completed", None, {"all_critical_fields_pass": 1})["value"] is None
 
 
+def test_shared_flash_roles_require_an_independent_formal_judge(monkeypatch):
+    from types import SimpleNamespace
+    from evals.judge import JudgeConfig, JudgePreflightError
+
+    base = config()
+    monkeypatch.setattr(JudgeConfig, "from_settings", lambda settings: base)
+    for name in ("MODEL", "BASE_URL", "API_KEY"):
+        monkeypatch.delenv(f"RAG_EVAL_JUDGE_{name}", raising=False)
+    settings = SimpleNamespace(main_model="deepseek-flash", light_model="deepseek-flash",
+                               deepseek_base_url=base.judge_base_url)
+    with pytest.raises(JudgePreflightError, match="RAG_EVAL_JUDGE_MODEL"):
+        formal_judge_config(settings)
+    monkeypatch.setenv("RAG_EVAL_JUDGE_MODEL", "independent-judge")
+    assert formal_judge_config(settings).judge_model == "independent-judge"
+
+
 def test_formal_deepseek_judge_explicitly_disables_default_thinking(monkeypatch):
     from types import SimpleNamespace
     from evals.judge import JudgeConfig
     monkeypatch.setattr(JudgeConfig, "from_settings", lambda settings: config())
     monkeypatch.setenv("RAG_EVAL_JUDGE_BASE_URL", "https://api.deepseek.com")
     monkeypatch.delenv("RAG_EVAL_JUDGE_THINKING", raising=False)
-    settings = SimpleNamespace(main_model="answer-model", light_model="deepseek-v4-flash", deepseek_base_url="https://api.deepseek.com")
+    settings = SimpleNamespace(main_model="answer-model", light_model="deepseek-flash", deepseek_base_url="https://api.deepseek.com")
     configured = formal_judge_config(settings)
     assert configured.thinking_mode == "disabled"
     assert configured.max_output_tokens == 8192

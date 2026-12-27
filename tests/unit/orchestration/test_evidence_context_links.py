@@ -1,4 +1,4 @@
-"""Scope legacy policy evidence by the user's question, never a generated search hint."""
+"""Use graded context links across original, versioned passages."""
 
 import json
 
@@ -44,16 +44,18 @@ async def prepare(batch, question=QUESTION, snapshot=SNAPSHOT):
     )
 
 
-async def test_legacy_policy_binds_body_and_scope_to_exact_document_version():
+async def test_competing_versions_survive_until_independent_review():
     bundle = await prepare(SIX)
-    assert {i.parent_id for i in bundle.packed.items} == {"amount", "scope"}
-    assert set(bundle.candidate_map) == {"c-amount", "c-scope"}
+    # Generic diversity caps can omit items but never apply a semantic filter.
+    assert bundle.packed == (await prepare(SIX, "")).packed
+    assert {"amount", "scope", "old", "unknown"} <= {i.parent_id for i in bundle.packed.items}
+    assert {"c-amount", "c-old"} <= set(bundle.candidate_map)
     assert set(bundle.source_map) == set(bundle.packed.manifest)
-    assert bundle.policy_support == {bundle.candidate_map["c-amount"][0]: bundle.candidate_map["c-scope"]}
+    assert not bundle.policy_support
     assert PreparedBundle.model_validate_json(bundle.model_dump_json()).bundle_hash == bundle.bundle_hash
 
 
-async def test_equal_scope_conflicts_survive_but_negation_and_examples_do_not_bind():
+async def test_conflicts_negation_and_examples_are_visible_to_semantic_review():
     batch = policy(
         ("a", "a", "v1", SCOPE_TEXT + "上限500元。"),
         ("b", "b", "v2", SCOPE_TEXT.replace("适用", "适 用") + "上限600元。"),
@@ -63,7 +65,7 @@ async def test_equal_scope_conflicts_survive_but_negation_and_examples_do_not_bi
         ("f", "f", "v6", SCOPE_TEXT.replace("远航物流", "其他物流")),
     )
     bundle = await prepare(batch)
-    assert {i.document_id for i in bundle.packed.items} == {"a", "b"}
+    assert {i.document_id for i in bundle.packed.items} == {"a", "b", "c", "d", "e", "f"}
 
 
 @pytest.mark.parametrize(
@@ -82,13 +84,21 @@ async def test_search_rewrite_cannot_narrow_unrelated_or_multi_target_request(qu
     assert not result.policy_support
 
 
-async def test_scope_not_in_packed_budget_cannot_license_amount():
-    batch = policy(
-        ("a", "d", "now", "2026年每人每晚500元。"),
-        ("b", "d", "now", "长段落。" * 250 + SCOPE_TEXT),
-    )
-    bundle = await prepare(batch, snapshot=SNAPSHOT.model_copy(update={"max_evidence_tokens": 180}))
-    assert "500元" not in bundle.packed.rendered_context or SCOPE_TEXT in bundle.packed.rendered_context
+@pytest.mark.parametrize("context", ["missing", "old", "unknown", "scope"])
+async def test_incomplete_or_cross_version_context_cannot_license_a_fact(context):
+    from agentic_rag.orchestration.assessment import validate_grade
+    from agentic_rag.orchestration.contracts import GradeResult
+
+    bundle = await prepare(SIX)
+    refs = {i.parent_id: i.evidence_id for i in bundle.packed.items}
+    grade = GradeResult(bundle_hash=bundle.bundle_hash, decision="sufficient",
+        coverage=[{"criterion_id": "standard", "status": "supported", "evidence_refs": list(refs.values())}],
+        context_links=[{"evidence_ref": refs["amount"], "context_refs": [refs.get(context, context)]}])
+    if context == "scope":
+        validate_grade(grade, bundle)
+    else:
+        with pytest.raises(ValueError, match="context link"):
+            validate_grade(grade, bundle)
 
 
 async def test_no_positive_authority_or_explicit_selection_keeps_legacy_review():
@@ -124,14 +134,15 @@ async def test_a_still_applicable_older_policy_quoting_current_year_is_not_silen
     assert "500元" in result.packed.rendered_context and "600元" in result.packed.rendered_context
 
 
-async def test_cropped_competing_scope_cannot_turn_conflict_into_a_single_supported_version():
-    batch = policy(
-        ("a", "d", "now", SCOPE_TEXT + "上限500元。"),
-        ("b", "e", "other", "2026年每人每晚600元。"),
-        ("c", "e", "other", "长段落。" * 250 + SCOPE_TEXT),
-    )
-    result = await prepare(batch, snapshot=SNAPSHOT.model_copy(update={"max_evidence_tokens": 240}))
-    assert result.uncovered_criteria == ("standard",)
+async def test_conflict_cannot_be_promoted_to_sufficient_even_with_references():
+    from agentic_rag.orchestration.contracts import GradeResult
+    from agentic_rag.orchestration.assessment import validate_grade
+
+    bundle = await prepare(SIX)
+    conflict = GradeResult(bundle_hash=bundle.bundle_hash, decision="sufficient",
+        coverage=[{"criterion_id": "standard", "status": "conflict", "evidence_refs": list(bundle.packed.manifest)}])
+    with pytest.raises(ValueError, match="conflict"):
+        validate_grade(conflict, bundle)
 
 
 async def test_multiple_populations_in_one_policy_do_not_assume_one_shared_scope():
@@ -145,10 +156,24 @@ async def test_multiple_populations_in_one_policy_do_not_assume_one_shared_scope
 
 
 @pytest.mark.parametrize("cite", [("amount",), ("scope",), ("amount", "scope")])
-async def test_fast_review_and_citation_gate_receive_only_the_matching_pair(store, cite):
+async def test_reviewer_selects_sources_and_publication_enforces_same_version_link(store, cite):
     class PolicyProvider(Provider):
         async def retrieve_candidates(self, request, scope, snapshot, **kwargs):
             return SIX.model_copy(update={"snapshot_id": snapshot.snapshot_id})
+
+        async def complete_structured(self, call, schema):
+            response = await super().complete_structured(call, schema)
+            if schema.__name__ == "GradeResult":
+                bundle = await prepare(SIX, snapshot=call.snapshot)
+                refs = {i.parent_id: i.evidence_id for i in bundle.packed.items}
+                choice = schema.model_validate({
+                    "decision": "sufficient",
+                    "coverage": [{"criterion_id": "answer", "status": "supported",
+                                  "evidence_refs": [refs["amount"], refs["scope"]]}],
+                    "context_links": [{"evidence_ref": refs["amount"], "context_refs": [refs["scope"]]}],
+                })
+                return response.model_copy(update={"value": choice})
+            return response
 
         async def stream(self, call):
             frozen = json.loads(call.messages[1]["content"])
@@ -161,5 +186,36 @@ async def test_fast_review_and_citation_gate_receive_only_the_matching_pair(stor
     provider = PolicyProvider({"calls": [invoke("fast_retrieval", query=SIX.query, on_sufficient="finish")]})
     state = await drive(store, provider)
     request = json.loads(provider.requests["GradeResult"].messages[1]["content"])
-    assert len(request["evidence_ids"]) == 2 and "700元" not in request["evidence"]
+    assert len(request["evidence_ids"]) == len((await prepare(SIX)).packed.items) and "700元" in request["evidence"]
+    assert len(state["answer"]["input"]["evidence"]) == 2
     assert state["answer"]["faithfulness"] == ("passed" if len(cite) == 2 else "failed")
+
+
+async def test_missing_required_document_demotes_context_links_and_reports_gap():
+    from agentic_rag.orchestration.assessment import constrain_sources, validate_grade
+    from agentic_rag.orchestration.contracts import GradeResult
+
+    bundle = await prepare(SIX)
+    refs = {i.parent_id: i.evidence_id for i in bundle.packed.items}
+    grade = GradeResult(bundle_hash=bundle.bundle_hash, decision="sufficient",
+        coverage=[{"criterion_id": "standard", "status": "supported", "evidence_refs": list(refs.values())}],
+        context_links=[{"evidence_ref": refs["amount"], "context_refs": [refs["scope"]]}])
+
+    class DB:
+        async def execute(self, statement):
+            return self
+
+        def scalar_one(self):
+            return bundle.model_dump(mode="json")
+
+    run = {"data": {
+        "groups": {"group": {"spec": {"members": [{"task_key": "lookup"}]}}},
+        "tasks": {"lookup": {"spec": {"criteria": [{"id": "standard"}],
+                                      "sources": {"required_document_ids": ["absent"]}}}},
+    }}
+    raw = await constrain_sources(DB(), run, {"payload": {"group_key": "group", "bundle_ref": "source"}},
+                                  grade.model_dump(mode="json"))
+    limited = GradeResult.model_validate(raw)
+    validate_grade(limited, bundle)
+    assert limited.decision == "insufficient" and not limited.context_links
+    assert limited.gaps and "absent" in limited.gaps[0].description

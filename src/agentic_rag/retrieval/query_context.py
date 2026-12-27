@@ -99,3 +99,20 @@ class BusinessScopeCoverageProvider(Protocol):
 def business_kwargs(context: QueryBusinessContext | None) -> dict:
     """Omit the new keyword for legacy compositions and their existing ports."""
     return {"business_context": context} if context is not None else {}
+
+
+def business_view(context: dict | None) -> dict:
+    """Project semantic values for planning, keeping ownership and access bounds private."""
+    if not context:
+        return {}
+    profile = context.get("trusted_profile") or {}
+    return {
+        "profile": {k: profile[k] for k in ("companies", "population") if profile.get(k)},
+        **{
+            key: [
+                {k: v for k, v in item.items() if k in {"field", "value", "resolution_status", "source_kind"}}
+                for item in context.get(key, ())
+            ]
+            for key in ("source_scope", "confirmed_reference", "task_targets")
+        },
+    }

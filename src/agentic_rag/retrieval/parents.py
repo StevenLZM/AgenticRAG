@@ -18,8 +18,7 @@ def aggregate_parents(
 ) -> list[ParentEvidence]:
     """Group reranked children into a deterministic, bounded parent list.
 
-    Children retain input order. Paired scope and topic hits retain their
-    positions ahead of ordinary hits. Other parents use the latest available
+    Children retain input order. Parents use the latest available
     stage score and the best matching child's position as a stable tie breaker.
     """
     if max_children_per_parent < 1:
@@ -33,9 +32,13 @@ def aggregate_parents(
         if selection is None:
             selection = _ParentSelection(best_hit=hit, first_position=position)
             selections[hit.parent_id] = selection
-        elif (hit.scope_priority, hit.ranking_score) > (
-            selection.best_hit.scope_priority, selection.best_hit.ranking_score
+        elif (
+            hit.user_id != selection.best_hit.user_id
+            or hit.document_id != selection.best_hit.document_id
+            or hit.document_version_id != selection.best_hit.document_version_id
         ):
+            raise ParentScopeViolation("conflicting source provenance for one parent")
+        elif hit.ranking_score > selection.best_hit.ranking_score:
             selection.best_hit = hit
             selection.best_position = position
 
@@ -45,9 +48,7 @@ def aggregate_parents(
     ordered = sorted(
         selections.values(),
         key=lambda selection: (
-            # Respect paired rerank positions without replacing raw model scores.
-            not selection.best_hit.scope_priority,
-            selection.best_position if selection.best_hit.scope_priority else -selection.best_hit.ranking_score,
+            -selection.best_hit.ranking_score,
             selection.best_position,
             selection.best_hit.parent_id,
         ),

@@ -93,3 +93,70 @@ async def test_negative_review_is_never_upgraded():
     bound = await assess(task, result, evidence, Execution({"decision": "needs_input", "gaps": [gap]}))
     assert bound.decision == "needs_input" and not bound.supported_criteria
     assert bound.gaps[0].description == gap["description"]
+
+
+@pytest.mark.parametrize("stage", ["prepare", "grade"])
+async def test_analysis_dependencies_reject_foreign_runs_and_mutated_sql_inputs(store, stage):
+    from sqlalchemy import update
+    from agentic_rag.orchestration import schema
+    from agentic_rag.orchestration.analysis_assessment import load_inputs
+    from tests.unit.orchestration.test_store import finish_candidate, prepare_and_grade
+
+    first, second = await dispatch(store)
+    await finish_candidate(store, first, "r1")
+    await finish_candidate(store, second, "r2")
+    grade = await prepare_and_grade(store)
+    await store.accept_grade("run-1", "g1", grade)
+    dependencies = {"r1": grade, "r2": grade}
+    async with store.session_factory.begin() as db:
+        original, = await load_inputs(db, dependencies, run_id="run-1")
+        assert original.grade.bundle_hash == original.bundle.bundle_hash
+        with pytest.raises(ValueError, match="analysis dependencies"):
+            await load_inputs(db, dependencies, run_id="another-run")
+        await db.execute(update(schema.results).where(schema.results.c.stage == stage).values(content_hash="a" * 64))
+        with pytest.raises(ValueError, match="content mismatch"):
+            await load_inputs(db, dependencies, run_id="run-1")
+
+
+def test_original_general_arithmetic_record_keeps_review_hash_after_reload():
+    from agentic_rag.orchestration.agents import AnalysisResult
+
+    operand = {"source_kind": "user_input", "evidence_ref": "query", "bundle_hash": "saved",
+               "quote": "3.1", "unit": "number", "entity": "user_input", "period": "unspecified", "value": 3.1}
+    raw = {
+        "task_key": "a", "task_revision": 1, "round_id": 1, "input_version": 1, "dependency_results": {},
+        "status": "completed", "findings": [], "gaps": [], "context": {},
+        "calculations": [{"id": "s", "criterion_ids": ["c"], "operands": [operand], "operation": "sum",
+                          "expression": "3.1", "value": 3.1, "unit": "number"}],
+    }
+    assert content_hash(AnalysisResult.model_validate(raw)) == content_hash(raw)
+
+
+async def test_incompatible_saved_analysis_is_consumed_once_and_never_released(store, monkeypatch):
+    """Simulate an upgrade between a legacy review commit and its inbox receipt."""
+    from sqlalchemy import select, update
+    from agentic_rag.orchestration import analysis_assessment, schema
+    from tests.unit.orchestration.test_tool_supervisor import Provider, drive, invoke, start
+
+    await start(store, "请合并 100 和 120。")
+    accept = analysis_assessment.accept_analysis
+
+    async def restore_retired_record(db, run, result_id, payload):
+        table = schema.results
+        key = run["data"]["tasks"]["total"]["analysis_result_ref"]
+        old = await db.scalar(select(table.c.payload).where(table.c.id == key))
+        old["calculations"][0]["operation"] = "retired_operation"
+        old_review = {**payload, "result_hash": content_hash(old)}
+        for rid, raw in ((key, old), (result_id, old_review)):
+            await db.execute(update(table).where(table.c.id == rid).values(payload=raw, content_hash=content_hash(raw)))
+        await accept(db, run, result_id, old_review)
+
+    monkeypatch.setattr(analysis_assessment, "accept_analysis", restore_retired_record)
+    provider = Provider({"calls": [invoke("spawn_agents", tasks=[
+        {"key": "total", "role": "analysis", "objective": "Sum", "calculation_required": True}])]},
+        {"action": "finish", "mode": "partial"})
+    data = await drive(store, provider)
+    assert not data["pending_results"] and not data["tasks"]["total"]["accepted_ref"]
+    assert data["tasks"]["total"]["usage"]["model_calls"] == 2
+    assert sum(f.get("error") == "incompatible_analysis_record" for f in data["feedback"]) == 1
+    assert data["answer"]["faithfulness"] == "unavailable" and "220" not in data["answer"]["text"]

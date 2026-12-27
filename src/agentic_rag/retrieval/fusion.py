@@ -7,24 +7,6 @@ from collections.abc import Sequence
 from agentic_rag.retrieval.models import ChildHit
 
 
-def pair_scope_hits(ranked: list[ChildHit]) -> list[ChildHit]:
-    """Keep the strongest topical hit and its original scope together before truncation."""
-    anchors = {
-        (h.user_id, h.document_id, h.document_version_id): h
-        for h in ranked if h.scope_priority == 2
-    }
-    paired = [h for h in ranked if h.scope_priority == 3]
-    if not anchors and not paired:
-        return ranked
-    for hit in ranked:
-        if hit.scope_priority == 1:
-            anchor = anchors.pop((hit.user_id, hit.document_id, hit.document_version_id), None)
-            if anchor:
-                paired.extend((hit, anchor))
-    used = {h.child_id for h in paired}
-    return [*paired, *(h for h in ranked if h.child_id not in used)]
-
-
 def reciprocal_rank_score(rank: int, k: int = 60) -> float:
     """Return the reciprocal-rank contribution for a one-based lane rank."""
     if rank <= 0:
@@ -70,15 +52,12 @@ def rrf_fuse(
             best_ranks[hit.child_id] = min(best_ranks.get(hit.child_id, rank), rank)
             if previous is None:
                 hits[hit.child_id] = hit
-            elif hit.scope_priority > previous.scope_priority:
-                hits[hit.child_id] = previous.model_copy(update={"scope_priority": hit.scope_priority})
 
     child_ids = sorted(
         hits,
         key=lambda child_id: (-scores[child_id], best_ranks[child_id], child_id),
     )
-    ordered = pair_scope_hits([hits[key] for key in child_ids])
     return [
-        hit.model_copy(update={"rrf_score": scores[hit.child_id], "rerank_score": None})
-        for hit in ordered[:limit]
+        hits[key].model_copy(update={"rrf_score": scores[key], "rerank_score": None})
+        for key in child_ids[:limit]
     ]

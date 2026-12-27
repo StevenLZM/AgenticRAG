@@ -49,7 +49,8 @@ async def test_run_freezes_profile_before_dispatch_and_worker_resume(store):
         SNAPSHOT,
         execution.business_context,
     )
-    assert "星河公司" in plan.dense_query and plan.profile_revision == "p1"
+    assert execution.business_context.trusted_profile.companies == ("星河公司",)
+    assert "星河公司" not in plan.dense_query and plan.profile_revision == "p1"
     assert profiles.calls == 1
 
 

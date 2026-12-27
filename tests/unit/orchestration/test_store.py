@@ -13,7 +13,8 @@ from tests.unit.orchestration.test_evidence import SNAPSHOT, candidate, ranked
 
 def plan():
     return DispatchPlan.model_validate({
-        "tasks": [task_payload(), task_payload("r2")], "groups": [group_payload("r1", "r2")],
+        "tasks": [task_payload(), {**task_payload("r2"), "objective": "Verify reporting scope in the notes."}],
+        "groups": [group_payload("r1", "r2")],
     })
 
 

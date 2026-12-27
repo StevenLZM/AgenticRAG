@@ -123,13 +123,16 @@ async def shared_factual_scores(metric, response, reference):
 
 
 def formal_judge_config(settings) -> JudgeConfig:
-    """Separate model by default; provider/model can both be explicitly changed."""
+    """Require a separate judge even when both application roles share one model."""
     base = JudgeConfig.from_settings(settings)
     model = os.environ.get("RAG_EVAL_JUDGE_MODEL", settings.light_model)
     url = os.environ.get("RAG_EVAL_JUDGE_BASE_URL", base.judge_base_url)
     secret = os.environ.get("RAG_EVAL_JUDGE_API_KEY")
     if model == settings.main_model and url == settings.deepseek_base_url:
-        raise JudgePreflightError("configure a judge distinct from the answering model")
+        raise JudgePreflightError(
+            "configure a judge distinct from the answering model using RAG_EVAL_JUDGE_MODEL "
+            "and, for a separate provider, RAG_EVAL_JUDGE_BASE_URL and RAG_EVAL_JUDGE_API_KEY"
+        )
     thinking = os.environ.get("RAG_EVAL_JUDGE_THINKING", "disabled" if urlparse(url).hostname == "api.deepseek.com" else "default")
     return JudgeConfig.model_validate({**base.model_dump(), "judge_model": model, "judge_base_url": url,
         "judge_api_key": SecretStr(secret) if secret else base.judge_api_key,

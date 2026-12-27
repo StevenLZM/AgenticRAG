@@ -311,7 +311,9 @@ async def plan():
     from agentic_rag.retrieval.query_compiler import QueryCompiler
     from agentic_rag.retrieval.models import RetrievalRequest
 
-    return await QueryCompiler().compile(
+    from tests.unit.retrieval.test_query_compiler import Directory
+
+    return await QueryCompiler(directory=Directory()).compile(
         RetrievalRequest(query="星河公司普通员工上海标准？"), SCOPE, SNAPSHOT, None
     )
 
@@ -1265,7 +1267,7 @@ async def test_global_unresolved_self_scope_never_adopts_company_from_candidate(
     )
     assert (
         query_plan.resolution_status == "unresolved"
-        and not query_plan.effective_business_scope
+        and not any(r.resolution_status == "resolved" for r in query_plan.effective_business_scope)
     )
     query_plan = query_plan.model_copy(update={"resolution_status": status})
     packed = await pack(hydrator, hit, parent, query_plan=query_plan)

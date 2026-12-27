@@ -48,7 +48,22 @@ from agentic_rag.runtime.models import RuntimeConfigSnapshot
 
 pytestmark = pytest.mark.integration
 
+# Migrations 0010 and 0011 add these tables without foreign keys.
+CONTEXT_TABLES = {
+    "context_build_budgets",
+    "context_build_items",
+    "context_build_reservations",
+    "retrieval_builds",
+    "retrieval_rebuild_jobs",
+    "context_release_gate",
+    "context_release_journal",
+    "context_maintenance_nonces",
+    "context_model_capacity",
+    "context_build_observations",
+}
+
 EXPECTED_TABLES = {
+    *CONTEXT_TABLES,
     "supervisor_runs", "agent_work_items", "agent_task_results",
     "supervisor_decisions", "evidence_input_snapshots", "supervisor_inbox",
     "supervisor_outbox", "answer_stream_chunks", "agent_resource_leases",
@@ -65,6 +80,9 @@ EXPECTED_TABLES = {
 }
 
 EXPECTED_INDEXES = {
+    "context_build_items": {"ix_context_build_items_build_id": ("build_id",)},
+    "context_build_reservations": {"ix_context_build_reservations_build_id": ("build_id",)},
+    "context_build_observations": {"ix_context_build_observations_build_id": ("build_id",)},
     "chat_sessions": {
         "ix_chat_sessions_user_activity": ("user_id", "deleted_at", "last_activity_at", "id"),
     },
@@ -94,6 +112,7 @@ EXPECTED_INDEXES = {
 }
 
 EXPECTED_FOREIGN_KEYS = {
+    **{table: {} for table in CONTEXT_TABLES},
     "supervisor_runs": {},
     "agent_work_items": {},
     "agent_task_results": {},
@@ -240,6 +259,17 @@ async def test_migration_creates_exact_schema_with_required_keys(
                 tuple(item["column_names"])
                 for item in inspector.get_unique_constraints("agent_events")
             }
+            generation_uniques = {
+                table: {
+                    item["name"]: tuple(item["column_names"])
+                    for item in inspector.get_unique_constraints(table)
+                }
+                for table in ("retrieval_builds", "retrieval_rebuild_jobs")
+            }
+            release_columns = {
+                table: {item["name"] for item in inspector.get_columns(table)}
+                for table in ("context_release_gate", "context_release_journal")
+            }
             indexes = {
                 table: {
                     item["name"]: tuple(item["column_names"])
@@ -277,6 +307,8 @@ async def test_migration_creates_exact_schema_with_required_keys(
                 tables,
                 run_uniques,
                 event_uniques,
+                generation_uniques,
+                release_columns,
                 indexes,
                 foreign_keys,
                 document_columns,
@@ -289,6 +321,8 @@ async def test_migration_creates_exact_schema_with_required_keys(
             tables,
             run_uniques,
             event_uniques,
+            generation_uniques,
+            release_columns,
             indexes,
             foreign_keys,
             document_columns,
@@ -300,6 +334,11 @@ async def test_migration_creates_exact_schema_with_required_keys(
     assert tables == EXPECTED_TABLES
     assert ("user_id", "thread_id", "active_slot") in run_uniques
     assert ("event_key",) in event_uniques
+    generation_key = ("user_id", "document_version_id", "index_generation")
+    assert generation_uniques["retrieval_builds"]["uq_retrieval_build_generation"] == generation_key
+    assert generation_uniques["retrieval_rebuild_jobs"]["uq_rebuild_generation"] == generation_key
+    assert {"active_journal_id", "execution_token", "execution_effect"} <= release_columns["context_release_gate"]
+    assert "recovery_receipts" in release_columns["context_release_journal"]
     typed_indexes = cast(dict[str, dict[str, tuple[str, ...]]], indexes)
     required_indexes = {
         table: {name: typed_indexes[table].get(name) for name in definitions}

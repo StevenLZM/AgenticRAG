@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from typing import Any
 from fastapi import Request, status
 from agentic_rag.api.errors import ApiException
-from agentic_rag.config import Settings
+from agentic_rag.config import DEFAULT_DEEPSEEK_MODEL, Settings
 from agentic_rag.domain.models import UserScope
 from agentic_rag.runtime.models import RuntimeConfigSnapshot
 
@@ -60,8 +60,8 @@ def runtime_snapshot(request: Request) -> RuntimeConfigSnapshot:
             app_version="0.1.0",
             graph_version="query-v1",
             prompt_version="prompt-v1",
-            main_model_id=str(getattr(settings, "main_model", "deepseek-v4-pro")),
-            light_model_id=str(getattr(settings, "light_model", "deepseek-v4-flash")),
+            main_model_id=str(getattr(settings, "main_model", DEFAULT_DEEPSEEK_MODEL)),
+            light_model_id=str(getattr(settings, "light_model", DEFAULT_DEEPSEEK_MODEL)),
             embedding_model=str(
                 getattr(settings, "embedding_model", "text-embedding-v3")
             ),

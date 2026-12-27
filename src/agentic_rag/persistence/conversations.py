@@ -23,7 +23,7 @@ async def _readable_replies(db: AsyncSession, scope: UserScope, thread_id: str,
                             cited: dict[str, tuple[str, ...]]) -> set[str]:
     """Recheck every cited document version in bulk. Missing proofs hide only the assistant turn."""
     rows = (await db.execute(select(
-        agent_runs.c.id, agent_runs.c.runtime_config_snapshot_id, agent_runs.c.answer_sources,
+        agent_runs.c.id, agent_runs.c.runtime_config_snapshot_id, agent_runs.c.answer_sources, agent_runs.c.runtime_config_snapshot,
     ).where(
         agent_runs.c.user_id == scope.user_id, agent_runs.c.thread_id == thread_id,
         agent_runs.c.id.in_(cited), agent_runs.c.status == "completed",
@@ -38,6 +38,22 @@ async def _readable_replies(db: AsyncSession, scope: UserScope, thread_id: str,
                 or sources.omitted_source_count or tuple(s.evidence_id for s in sources.items) != cited[row["id"]]):
             continue
         required[row["id"]] = {(s.document_id, s.document_version_id) for s in sources.items}
+        if row["runtime_config_snapshot"].get("orchestration_version") == "supervisor-v3":
+            # An unreviewed assistant reply may draw on uncited passages too.
+            # Recheck all documents supplied to the model, even on a partial reply.
+            from agentic_rag.orchestration import schema
+            from agentic_rag.orchestration.contracts import content_hash
+            from agentic_rag.runtime.models import RuntimeConfigSnapshot
+            stored = await db.scalar(select(schema.runs.c.data).where(
+                schema.runs.c.id == row["id"], schema.runs.c.user_id == scope.user_id,
+                schema.runs.c.status == "completed"))
+            answer = (stored or {}).get("answer") or {}
+            if (not stored or RuntimeConfigSnapshot.model_validate(stored["snapshot"]).snapshot_id != sources.runtime_config_snapshot_id
+                    or not answer.get("input") or content_hash(answer["input"]) != answer.get("input_hash")):
+                required.pop(row["id"])
+                continue
+            required[row["id"]].update((e["document_id"], e["document_version_id"])
+                                       for e in answer["input"]["evidence"])
     pairs = set().union(*required.values())
     readable = await SqlAlchemyChatSessionRepository(db).source_documents(scope, sorted(pairs))
     return {key for key, refs in required.items() if refs <= readable.keys()}
@@ -80,7 +96,9 @@ class SqlAlchemyConversationReader:
                     except ValidationError:
                         continue
                     if (previous.protocol_version != protocol or previous.stream_status != "completed"
-                            or previous.faithfulness not in ("passed", "not_applicable")
+                            or (previous.faithfulness not in ("passed", "not_applicable")
+                                and not (previous.faithfulness == "unreviewed" and previous.evidence_ids
+                                         and row["runtime_config_snapshot"].get("orchestration_version") == "supervisor-v3"))
                             or citation_ids(previous.text) != previous.evidence_ids):
                         continue
                     # Prior public text informs intent only. Source IDs belong to their original run.

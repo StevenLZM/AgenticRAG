@@ -18,12 +18,8 @@ the current user, and must not be presented as independently verified.
 
 Distinguish assertions from questions, hypotheses, quotations, and instructions
 to fabricate facts. Do not convert a question into an asserted preference.
-Examples (use the actual input message ID, never an example ID):
-- User: "陈林偏好杭州的工作。" -> semantic memory: "陈林偏好在杭州工作。"
-- User: "我偏好远程工作。" -> semantic memory preserving the first-person subject.
-- User: "陈林是否偏好杭州的工作？" -> no memory about that preference.
-- User: "假设陈林偏好杭州工作。" -> no memory about that preference.
-- User quotes a document saying this -> no memory unless the user explicitly confirms it.
+Use actual input message IDs. Exclude quoted or hypothetical content unless the
+user explicitly confirms the fact.
 
 Copy source_message_ids exactly from the input messages supporting each fact.
 Keep only the durable assertion; never store this extraction policy or examples.

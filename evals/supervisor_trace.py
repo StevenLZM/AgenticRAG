@@ -43,6 +43,8 @@ def _verify_stream(run, answer, public, chunks, *, insufficient=False):
     first, length = None, 0
     completed = False
     text_status = "not_applicable" if public.faithfulness == "not_applicable" else "pending"
+    if public.faithfulness == "unreviewed":
+        text_status = "unreviewed"
     if insufficient:
         text_status = "unavailable"
     for seq, chunk in enumerate(chunks, 1):
@@ -84,12 +86,14 @@ def _answer_view(run, row, work, chunks, accepted, results):
     frozen = answer["input"]
     public = public_answer(row)
     direct = public.protocol_version == SUPERVISOR_V2.wire_version and public.mode in {"chat", "clarification"}
-    if direct or public.mode == "user_input":
+    react = row["data"]["snapshot"].get("orchestration_version") == "supervisor-v3"
+    if not react and (direct or public.mode == "user_input"):
         question = public.text if public.mode == "clarification" else ""
         if (frozen != non_document_input(row["data"], public.mode, question)
                 or any(w["stage"] == "quality" for w in work.values())):
             raise ValueError("unexpected evidence or review for a non-document answer")
-    insufficient = (public.protocol_version == SUPERVISOR_V2.wire_version and public.mode == "partial"
+    insufficient = not react and ((public.protocol_version == SUPERVISOR_V2.wire_version or row["data"].get("requires_calculation"))
+                    and public.mode == "partial"
                     and not frozen["evidence"] and not frozen["analyses"])
     if insufficient:
         from agentic_rag.orchestration.streaming import insufficient_message
@@ -99,18 +103,30 @@ def _answer_view(run, row, work, chunks, accepted, results):
             raise ValueError("invalid empty partial response")
     expected_question = run["question"]
     if public.protocol_version == SUPERVISOR_V2.wire_version and public.mode in {"full", "partial"}:
-        from agentic_rag.orchestration.lookup_constraints import resolve_followup
-        expected_question = resolve_followup(run["question"], tuple(row["data"]["history"]))
+        # New snapshots retain the original question. Older runs froze a resolved
+        # question, stored durably alongside the raw turn.
+        if row["data"]["question"] != run["question"]:
+            raise ValueError("supervisor user turn mismatch")
+        if "requires_calculation" not in row["data"]:
+            expected_question = row["data"].get("resolved_question", run["question"])
     binding = {"epoch": answer["epoch"], "input_hash": content_hash(frozen)}
     if (frozen["question"] != expected_question or answer["input_hash"] != binding["input_hash"]
-            or [w["payload"] for w in work.values() if w["stage"] == "answer"] != ([] if direct or insufficient else [binding])):
+            or [w["payload"] for w in work.values() if w["stage"] == "answer"] != ([] if react or direct or insufficient else [binding])):
         raise ValueError("frozen supervisor input mismatch")
     if (run.get("answer") != public.model_dump(mode="json")
             or ("answer_sources" in run and run["answer_sources"] != source_snapshot(row))):
         raise ValueError("public and frozen supervisor answers differ")
     first = _verify_stream(run, answer, public, chunks, insufficient=insufficient)
 
-    for report in frozen["analyses"]:
+    if react:
+        from agentic_rag.orchestration.react_loop import reports
+        registered = row["data"]["react"]["sources"]
+        if (frozen["assessments"] or frozen["analyses"] != reports(row["data"])
+                or frozen["evidence"] != [registered[k] for k in sorted(registered, key=lambda k: int(k[1:]))]
+                or public.faithfulness != ("not_applicable" if direct else "unreviewed")):
+            raise ValueError("invalid native tool answer projection")
+
+    for report in ([] if react else frozen["analyses"]):
         task = row["data"]["tasks"][report["task_key"]]
         analysis = results.get(report["result_ref"])
         assessment = results.get(report["assessment_ref"])
@@ -121,7 +137,7 @@ def _answer_view(run, row, work, chunks, accepted, results):
                 or assessment["payload"]["decision"] != "accepted"):
             raise ValueError("frozen analysis does not bind an accepted assessment")
 
-    allowed = set()
+    allowed = {e["evidence_id"] for e in registered.values()} if react else set()
     for assessment in frozen["assessments"]:
         grade = accepted.get(assessment["grade_ref"])
         if (not grade or assessment["bundle_hash"] != grade["bundle_hash"]
@@ -137,7 +153,7 @@ def _answer_view(run, row, work, chunks, accepted, results):
     verified = set(public.evidence_ids)
     text = re.sub(r"\[cite:([^\]]{1,80})\]", lambda m: "" if m[1] in verified else m[0], public.text)
     failure = ("quality" if "answer_hash" in answer else "answer") if public.stream_status == "interrupted" else None
-    return {"answer": text.strip(), "public_answer": run["answer"], "answer_origin": "model" if text.strip() and not insufficient else "terminal_status",
+    return {"answer": text.strip(), "public_answer": run["answer"], "answer_origin": "model" if text.strip() and not insufficient and not answer.get("rejected_draft_hash") else "terminal_status",
             "failure_stage": failure, "cited_evidence_ids": list(public.evidence_ids),
             "answer_mode": public.mode, "quality_status": public.faithfulness,
             "terminal_status": public.stream_status, "ttft_seconds": first,
@@ -224,9 +240,11 @@ def _tool_state(data, decisions: dict[str, ToolDecision]):
         mode = answer["input"]["mode"]
         if mode == "chat" and [c["name"] for c in calls] != ["chat"]:
             raise ValueError("missing exclusive chat receipt")
-        if mode == "clarification" and not any(d.action == "clarify" and d.question == answer["text"]
-                                               for d in decisions.values()):
-            raise ValueError("clarification differs from supervisor decision")
+        if mode == "clarification":
+            from agentic_rag.orchestration.streaming import clarification_text
+            if not any(d.action == "clarify" and clarification_text(data, d.question) == answer["text"]
+                       for d in decisions.values()):
+                raise ValueError("clarification differs from supervisor decision")
         if mode == "user_input" and not any(d.action == "finish" and d.mode == mode for d in decisions.values()):
             raise ValueError("user-input answer lacks a finish decision")
     # Only final task-backed state is durable. Do not fabricate a todo history.
@@ -241,6 +259,9 @@ def _stages(results, work, snapshots, row, snapshot):
     candidates, bundles, parents, accepted = {}, {}, {}, {}
     grades, actions, errors = [], [], []
     data = row["data"]
+    if snapshot.orchestration_version == "supervisor-v3":
+        from evals.react_trace import react_stages
+        return react_stages(results, work, row, snapshot)
     decisions = {}
     tools = snapshot.orchestration_version == SUPERVISOR_V2.execution_version
     if tools and any(w["stage"] == "route" for w in work.values()):

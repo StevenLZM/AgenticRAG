@@ -304,7 +304,7 @@ async def test_evidence_grade_includes_original_scope_if_task_criteria_omit_comp
     assert execution.calls[0][1]["question"] == execution.question
 
 
-async def test_analysis_repair_binds_explicit_year_comparison_and_source():
+async def test_analysis_order_is_model_selected_but_source_identity_is_mandatory():
     from copy import deepcopy
     from agentic_rag.orchestration.agents import analysis_schema
 
@@ -317,10 +317,9 @@ async def test_analysis_repair_binds_explicit_year_comparison_and_source():
     assert schema.model_validate({"calculations": [request]}).calculations
     invalid = deepcopy(request)
     invalid["operands"].reverse()
-    with pytest.raises(ValidationError, match="baseline"):
-        schema.model_validate({"calculations": [invalid]})
-    # A decline can ask for the magnitude of the decrease.
-    analysis_schema(2, question="2025年相较2024年下降多少？", inputs=[source]).model_validate({"calculations": [invalid]})
+    from agentic_rag.orchestration.agents import calculate
+    reverse = schema.model_validate({"calculations": [invalid]}).calculations[0]
+    assert calculate(reverse, [source]).value == -20
     for field in ("bundle_hash", "entity"):
         invalid = deepcopy(request)
         invalid["operands"][0][field] = "not-a-source"

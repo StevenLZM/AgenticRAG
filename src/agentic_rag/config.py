@@ -15,6 +15,8 @@ from agentic_rag.models.indexing import (
 from agentic_rag.tool_runtime.mcp import McpServerConfig
 from agentic_rag.runtime.models import ContextBuildConfig
 
+DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+
 
 class Settings(BaseSettings):
     """Validated runtime settings for the application."""
@@ -36,7 +38,7 @@ class Settings(BaseSettings):
     qwen_api_key: SecretStr | None = None
     # Applies only to newly admitted Runs. Workers use the persisted snapshot.
     supervisor_enabled: bool = True
-    supervisor_version: Literal["supervisor-v1", "supervisor-v2"] = "supervisor-v2"
+    supervisor_version: Literal["supervisor-v1", "supervisor-v2", "supervisor-v3"] = "supervisor-v3"
     supervisor_review_timeout_seconds: float = Field(default=15.0, gt=0, le=300)
     query_context_enabled: bool = False
     context_pipeline_enabled: bool = False
@@ -60,7 +62,7 @@ class Settings(BaseSettings):
     mem0_embedding_api_key: SecretStr | None = None
     mem0_embedding_model: str = "text-embedding-v3"
     mem0_llm_enabled: bool = False
-    mem0_llm_model: str = "deepseek-v4-flash"
+    mem0_llm_model: str = DEFAULT_DEEPSEEK_MODEL
     mem0_llm_base_url: str | None = None
     mem0_llm_api_key: SecretStr | None = None
     mem0_elasticsearch_api_key: SecretStr | None = None
@@ -70,8 +72,8 @@ class Settings(BaseSettings):
     mem0_history_db_path: Path = Path("var/mem0/history.db")
     default_user_id: str = "default_user"
     allow_evaluation_requests: bool = False
-    main_model: str = "deepseek-v4-pro"
-    light_model: str = "deepseek-v4-flash"
+    main_model: str = DEFAULT_DEEPSEEK_MODEL
+    light_model: str = DEFAULT_DEEPSEEK_MODEL
     embedding_model: str = "text-embedding-v3"
     embedding_dimensions: int = 1024
     embedding_tokenizer_model: str = "Qwen/Qwen3-Embedding-0.6B"
